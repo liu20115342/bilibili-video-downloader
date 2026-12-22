@@ -112,11 +112,17 @@ case "$TARGET" in
   macos-*)
     OTOOL_OUT="$(otool -L "$BIN_PATH")"
     echo "$OTOOL_OUT"
-    if echo "$OTOOL_OUT" | grep -E '/opt/homebrew|/usr/local|libmp3lame|libz\.' >/dev/null 2>&1; then
-      echo "FAIL: unexpected non-system dynamic library dependency detected!" >&2
+    NON_SYSTEM_LIBS="$(echo "$OTOOL_OUT" | tail -n +2 | awk '{print $1}' | grep -vE '^(/usr/lib/|/System/Library/)' || true)"
+    if [[ -n "$NON_SYSTEM_LIBS" ]]; then
+      echo "FAIL: unexpected non-system dynamic library dependency detected:" >&2
+      echo "$NON_SYSTEM_LIBS" >&2
       exit 1
     fi
-    echo "PASS: macOS dynamic links restricted to system libraries only."
+    if echo "$OTOOL_OUT" | tail -n +2 | grep -E 'libmp3lame|libz\.' >/dev/null 2>&1; then
+      echo "FAIL: libmp3lame or libz must be statically linked!" >&2
+      exit 1
+    fi
+    echo "PASS: macOS dynamic links restricted strictly to /usr/lib/ and /System/Library/."
     ;;
   linux-x64)
     LDD_OUT="$(ldd "$BIN_PATH" 2>&1 || true)"
@@ -183,8 +189,8 @@ if [[ "$REQUIRE_X86ASM" -eq 1 ]]; then
 fi
 
 LICENSE_OUT="$("$BIN_PATH" -L)"
-if ! echo "$LICENSE_OUT" | grep -q "GNU Lesser General Public"; then
-  echo "FAIL: ffmpeg -L does not report LGPL!" >&2
+if ! echo "$LICENSE_OUT" | grep -q "GNU Lesser General Public" || ! echo "$LICENSE_OUT" | grep -q "version 2.1 of the License"; then
+  echo "FAIL: ffmpeg -L does not report LGPLv2.1!" >&2
   exit 1
 fi
 echo "PASS: LGPLv2.1+ license verified."
@@ -236,10 +242,9 @@ if not SYS_FFMPEG or not SYS_FFPROBE:
         f"(found ffmpeg={SYS_FFMPEG}, ffprobe={SYS_FFPROBE})."
     )
 
-# Valid minimal 1x1 VP8 lossy WebP fallback (used only if neither cwebp nor libwebp is available)
+# Valid minimal 2x2 VP8 lossy WebP fallback (even dimensions for yuvj420p; used only if neither cwebp nor libwebp is available)
 FALLBACK_WEBP_B64 = (
-    "UklGRkYAAABXRUJQVlA4IDoAAAAwAgCdASoBAAEAAUAmJYgCdLoAA3AA/v3+8f///8P///8A"
-    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+    "UklGRj4AAABXRUJQVlA4IDIAAADwAQCdASoCAAIAAUAmJaACdLoB+AAETAAA/vNpl/5glfkG7UP/0uD9Lg/S4P/SkAAAAA=="
 )
 
 tmp = tempfile.mkdtemp(prefix="bvd-ffmpeg-verify-")

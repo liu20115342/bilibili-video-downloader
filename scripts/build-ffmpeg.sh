@@ -31,8 +31,10 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TARGET=""
 OUTPUT_PATH=""
 WORKDIR=""
+OWN_WORKDIR=0
 CACHE_DIR=""
 KEEP_WORKDIR=0
+ALLOW_NO_X86ASM=0
 
 usage() {
   cat <<'EOF'
@@ -46,9 +48,10 @@ Targets:
 
 Options:
   --output <path>     Output binary path (default: src-tauri/ffmpeg/<sidecar-name>)
-  --workdir <path>    Temporary build directory (must not contain spaces)
+  --workdir <path>    Temporary build directory (must not contain spaces; preserved on exit)
   --cache-dir <path>  Directory to cache downloaded source tarballs
   --keep-workdir      Keep temporary build directory after completion
+  --allow-no-x86asm   Allow x86_64 build without nasm/yasm (disables x86asm SIMD)
   -h, --help          Show this help message
 EOF
 }
@@ -73,6 +76,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --keep-workdir)
       KEEP_WORKDIR=1
+      shift
+      ;;
+    --allow-no-x86asm)
+      ALLOW_NO_X86ASM=1
       shift
       ;;
     -h|--help)
@@ -118,7 +125,8 @@ if [[ -z "$OUTPUT_PATH" ]]; then
 fi
 
 if [[ -z "$WORKDIR" ]]; then
-  WORKDIR="/tmp/bvd-ffmpeg-build-${TARGET}-$$"
+  WORKDIR="$(mktemp -d "/tmp/bvd-ffmpeg-build-${TARGET}.XXXXXX")"
+  OWN_WORKDIR=1
 fi
 
 if [[ "$WORKDIR" == *" "* ]]; then
@@ -131,7 +139,7 @@ if [[ -z "$CACHE_DIR" ]]; then
 fi
 
 cleanup() {
-  if [[ "$KEEP_WORKDIR" -eq 0 && -d "$WORKDIR" ]]; then
+  if [[ "$OWN_WORKDIR" -eq 1 && "$KEEP_WORKDIR" -eq 0 && -d "$WORKDIR" ]]; then
     rm -rf "$WORKDIR"
   fi
 }
@@ -178,21 +186,31 @@ fetch_and_verify() {
   fi
 
   echo "==> Downloading ${filename}..."
-  curl -fsSL --retry 3 --retry-delay 2 -o "${dest}.tmp" "$url"
+  local tmp_file
+  tmp_file="$(mktemp "${CACHE_DIR}/${filename}.tmp.XXXXXX")"
+  if ! curl -fsSL --retry 3 --retry-delay 2 -o "$tmp_file" "$url"; then
+    rm -f "$tmp_file"
+    echo "Error: failed to download ${filename} from ${url}" >&2
+    exit 1
+  fi
   local actual
-  actual="$(sha256_file "${dest}.tmp")"
+  actual="$(sha256_file "$tmp_file")"
   if [[ "$actual" != "$expected_sha" ]]; then
-    rm -f "${dest}.tmp"
+    rm -f "$tmp_file"
     echo "Error: SHA-256 mismatch for ${filename}: expected ${expected_sha}, got ${actual}" >&2
     exit 1
   fi
-  mv "${dest}.tmp" "$dest"
+  mv -f "$tmp_file" "$dest"
   echo "==> Verified ${filename} (${actual})"
 }
 
 NPROC="$(detect_nproc)"
 PREFIX="${WORKDIR}/prefix"
 mkdir -p "$PREFIX/include" "$PREFIX/lib" "$WORKDIR/zlib" "$WORKDIR/lame" "$WORKDIR/ffmpeg"
+PREFIX_COMPILER="$PREFIX"
+if [[ "$TARGET" == "windows-x64" ]] && command -v cygpath >/dev/null 2>&1; then
+  PREFIX_COMPILER="$(cygpath -m "$PREFIX")"
+fi
 
 echo "==> Target:        ${TARGET}"
 echo "==> Output:        ${OUTPUT_PATH}"
@@ -260,8 +278,13 @@ case "$TARGET" in
       CAN_EXECUTE=0
     fi
     if ! command -v nasm >/dev/null 2>&1 && ! command -v yasm >/dev/null 2>&1; then
-      echo "==> Warning: neither nasm nor yasm found; disabling x86asm for macos-x64"
-      FFMPEG_PLATFORM_FLAGS+=(--disable-x86asm)
+      if [[ "$ALLOW_NO_X86ASM" -eq 1 ]]; then
+        echo "==> Warning: neither nasm nor yasm found; disabling x86asm for macos-x64 (--allow-no-x86asm)"
+        FFMPEG_PLATFORM_FLAGS+=(--disable-x86asm)
+      else
+        echo "Error: nasm (or yasm) is required for macos-x64 x86_64 SIMD assembly. Install nasm or pass --allow-no-x86asm." >&2
+        exit 1
+      fi
     fi
     STRIP_CMD=(strip -x)
     ;;
@@ -279,8 +302,13 @@ case "$TARGET" in
       --pkg-config-flags=--static
     )
     if ! command -v nasm >/dev/null 2>&1 && ! command -v yasm >/dev/null 2>&1; then
-      echo "==> Warning: neither nasm nor yasm found; disabling x86asm for linux-x64"
-      FFMPEG_PLATFORM_FLAGS+=(--disable-x86asm)
+      if [[ "$ALLOW_NO_X86ASM" -eq 1 ]]; then
+        echo "==> Warning: neither nasm nor yasm found; disabling x86asm for linux-x64 (--allow-no-x86asm)"
+        FFMPEG_PLATFORM_FLAGS+=(--disable-x86asm)
+      else
+        echo "Error: nasm (or yasm) is required for linux-x64 x86_64 SIMD assembly. Install nasm or pass --allow-no-x86asm." >&2
+        exit 1
+      fi
     fi
     STRIP_CMD=(strip --strip-unneeded)
     ;;
@@ -299,8 +327,13 @@ case "$TARGET" in
       --pkg-config-flags=--static
     )
     if ! command -v nasm >/dev/null 2>&1 && ! command -v yasm >/dev/null 2>&1; then
-      echo "==> Warning: neither nasm nor yasm found; disabling x86asm for windows-x64"
-      FFMPEG_PLATFORM_FLAGS+=(--disable-x86asm)
+      if [[ "$ALLOW_NO_X86ASM" -eq 1 ]]; then
+        echo "==> Warning: neither nasm nor yasm found; disabling x86asm for windows-x64 (--allow-no-x86asm)"
+        FFMPEG_PLATFORM_FLAGS+=(--disable-x86asm)
+      else
+        echo "Error: nasm (or yasm) is required for windows-x64 x86_64 SIMD assembly. Install nasm or pass --allow-no-x86asm." >&2
+        exit 1
+      fi
     fi
     STRIP_CMD=(strip)
     FFMPEG_BIN_NAME="ffmpeg.exe"
@@ -349,7 +382,7 @@ rm -f "${PREFIX}/lib/"*.dylib "${PREFIX}/lib/"*.so* "${PREFIX}/lib/"*.dll* "${PR
 
 echo "==> [3/3] Building minimal static LGPLv2.1+ FFmpeg ${FFMPEG_VERSION}..."
 FFMPEG_CONFIGURE_FLAGS=(
-  --prefix="$PREFIX"
+  --prefix="$PREFIX_COMPILER"
   "${FFMPEG_PLATFORM_FLAGS[@]}"
   --enable-static
   --disable-shared
@@ -375,8 +408,8 @@ FFMPEG_CONFIGURE_FLAGS=(
   --enable-encoder=libmp3lame,flac,mjpeg
   --enable-parser=aac,flac,mpegaudio,ac3,mjpeg,png,webp
   --enable-filter=aresample,aformat,anull,abuffer,abuffersink,scale,format,null,buffer,buffersink
-  --extra-cflags="${EXTRA_CFLAGS} -I${PREFIX}/include"
-  --extra-ldflags="${EXTRA_LDFLAGS} -L${PREFIX}/lib"
+  --extra-cflags="${EXTRA_CFLAGS} -I${PREFIX_COMPILER}/include"
+  --extra-ldflags="${EXTRA_LDFLAGS} -L${PREFIX_COMPILER}/lib"
 )
 
 if [[ -n "$EXTRA_LIBS" ]]; then
@@ -414,18 +447,26 @@ fi
 echo "==> Inspecting dynamic library dependencies..."
 case "$TARGET" in
   macos-*)
-    otool -L "$OUTPUT_PATH"
-    if otool -L "$OUTPUT_PATH" | grep -E '/opt/homebrew|/usr/local|libmp3lame|libz\.' >/dev/null 2>&1; then
-      echo "Error: unexpected non-system dynamic library dependency detected!" >&2
+    OTOOL_OUT="$(otool -L "$OUTPUT_PATH")"
+    echo "$OTOOL_OUT"
+    NON_SYSTEM_LIBS="$(echo "$OTOOL_OUT" | tail -n +2 | awk '{print $1}' | grep -vE '^(/usr/lib/|/System/Library/)' || true)"
+    if [[ -n "$NON_SYSTEM_LIBS" ]]; then
+      echo "Error: unexpected non-system dynamic library dependency detected:" >&2
+      echo "$NON_SYSTEM_LIBS" >&2
+      exit 1
+    fi
+    if echo "$OTOOL_OUT" | tail -n +2 | grep -E 'libmp3lame|libz\.' >/dev/null 2>&1; then
+      echo "Error: libmp3lame or libz must be statically linked!" >&2
       exit 1
     fi
     ;;
   linux-x64)
-    if ldd "$OUTPUT_PATH" 2>&1 | grep -qiE 'not a dynamic executable|statically linked'; then
+    LDD_OUT="$(ldd "$OUTPUT_PATH" 2>&1 || true)"
+    echo "$LDD_OUT"
+    if echo "$LDD_OUT" | grep -qiE 'not a dynamic executable|statically linked'; then
       echo "Static ELF verified (no dynamic library dependencies)."
     else
-      ldd "$OUTPUT_PATH"
-      if ldd "$OUTPUT_PATH" | grep -E 'libmp3lame|libz\.so' >/dev/null 2>&1; then
+      if echo "$LDD_OUT" | grep -E 'libmp3lame|libz\.so' >/dev/null 2>&1; then
         echo "Error: libmp3lame or libz must be statically linked!" >&2
         exit 1
       fi
@@ -433,8 +474,9 @@ case "$TARGET" in
     ;;
   windows-x64)
     if command -v objdump >/dev/null 2>&1; then
-      objdump -p "$OUTPUT_PATH" | grep -i "DLL Name:" || true
-      if objdump -p "$OUTPUT_PATH" | grep -i "DLL Name:" | grep -iE 'libmp3lame|zlib|libgcc|libwinpthread|libstdc' >/dev/null 2>&1; then
+      DLL_OUT="$(objdump -p "$OUTPUT_PATH" | grep -i "DLL Name:" || true)"
+      echo "$DLL_OUT"
+      if echo "$DLL_OUT" | grep -iE 'libmp3lame|zlib|libgcc|libwinpthread|libstdc' >/dev/null 2>&1; then
         echo "Error: unexpected MinGW/external DLL dependency detected!" >&2
         exit 1
       fi
@@ -446,13 +488,13 @@ if [[ "$CAN_EXECUTE" -eq 1 ]]; then
   echo "==> Verifying license and configuration..."
   VERSION_OUT="$("$OUTPUT_PATH" -version)"
   echo "$VERSION_OUT"
-  if echo "$VERSION_OUT" | grep -E -- '--enable-gpl|--enable-nonfree' >/dev/null 2>&1; then
-    echo "Error: GPL or nonfree flag present in FFmpeg build!" >&2
+  if echo "$VERSION_OUT" | grep -E -- '--enable-gpl|--enable-nonfree|--enable-version3' >/dev/null 2>&1; then
+    echo "Error: GPL, nonfree, or version3 flag present in FFmpeg build!" >&2
     exit 1
   fi
   LICENSE_OUT="$("$OUTPUT_PATH" -L)"
-  if ! echo "$LICENSE_OUT" | grep -q "GNU Lesser General Public"; then
-    echo "Error: FFmpeg license output does not report LGPL!" >&2
+  if ! echo "$LICENSE_OUT" | grep -q "GNU Lesser General Public" || ! echo "$LICENSE_OUT" | grep -q "version 2.1 of the License"; then
+    echo "Error: FFmpeg license output does not report LGPLv2.1!" >&2
     exit 1
   fi
   echo "==> LGPLv2.1+ license verified."

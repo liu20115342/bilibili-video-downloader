@@ -82,7 +82,8 @@ impl Config {
             .and_then(|value| {
                 value
                     .as_object()
-                    .map(|map| map.contains_key("download_mode"))
+                    .and_then(|map| map.get("download_mode"))
+                    .map(|mode| !mode.is_null())
             })
             .unwrap_or(false);
 
@@ -102,18 +103,10 @@ impl Config {
         self.download_audio = download_audio;
     }
 
-    pub fn reconcile_download_mode(&mut self, previous: &Config) {
-        if self.download_mode != previous.download_mode {
-            self.sync_legacy_download_flags();
-        } else if self.download_video != previous.download_video
-            || self.download_audio != previous.download_audio
-        {
-            self.download_mode =
-                DownloadMode::from_legacy_booleans(self.download_video, self.download_audio);
-            self.sync_legacy_download_flags();
-        } else {
-            self.sync_legacy_download_flags();
-        }
+    /// Normalize a config payload on save: `download_mode` is the single source of truth
+    /// and legacy `download_video`/`download_audio` booleans are strictly derived from it.
+    pub fn apply_save_normalization(&mut self) {
+        self.sync_legacy_download_flags();
     }
 
     #[instrument(level = "error", skip_all)]
@@ -139,9 +132,7 @@ impl Config {
         let serde_json::Value::Object(default_map) = default_config_value else {
             return Config::default_with_dir(app_data_dir);
         };
-        for (key, value) in default_map {
-            map.entry(key).or_insert(value);
-        }
+        fill_missing_or_null_defaults(map, default_map);
         let Ok(config) = serde_json::from_value(json_value) else {
             return Config::default_with_dir(app_data_dir);
         };
@@ -287,6 +278,28 @@ pub struct AudioOnlyExtraConfig {
     pub download_json: bool,
 }
 
+fn fill_missing_or_null_defaults(
+    target: &mut serde_json::Map<String, serde_json::Value>,
+    defaults: serde_json::Map<String, serde_json::Value>,
+) {
+    for (key, default_value) in defaults {
+        match target.get_mut(&key) {
+            None => {
+                target.insert(key, default_value);
+            }
+            Some(existing) if existing.is_null() && !default_value.is_null() => {
+                *existing = default_value;
+            }
+            Some(serde_json::Value::Object(existing_obj)) => {
+                if let serde_json::Value::Object(default_obj) = default_value {
+                    fill_missing_or_null_defaults(existing_obj, default_obj);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,20 +404,68 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_download_mode_syncs_legacy_flags_and_vice_versa() {
-        let base = Config::default_with_dir(Path::new("/tmp/app_data"));
+    fn consecutive_save_config_calls_do_not_rollback_download_mode_on_stale_booleans() {
+        let mut persisted = Config::default_with_dir(Path::new("/tmp/app_data"));
 
-        let mut updated_by_mode = base.clone();
-        updated_by_mode.download_mode = DownloadMode::AudioOnly;
-        updated_by_mode.reconcile_download_mode(&base);
-        assert!(!updated_by_mode.download_video);
-        assert!(updated_by_mode.download_audio);
+        // Save 1: client switches to AudioOnly while still carrying stale download_video=true, download_audio=true
+        let mut first_save = persisted.clone();
+        first_save.download_mode = DownloadMode::AudioOnly;
+        first_save.download_video = true;
+        first_save.download_audio = true;
+        first_save.apply_save_normalization();
+        persisted = first_save;
 
-        let mut updated_by_legacy = base.clone();
-        updated_by_legacy.download_audio = false;
-        updated_by_legacy.reconcile_download_mode(&base);
-        assert_eq!(updated_by_legacy.download_mode, DownloadMode::VideoOnly);
-        assert!(updated_by_legacy.download_video);
-        assert!(!updated_by_legacy.download_audio);
+        assert_eq!(persisted.download_mode, DownloadMode::AudioOnly);
+        assert!(!persisted.download_video);
+        assert!(persisted.download_audio);
+
+        // Save 2: client changes an unrelated field (e.g. task_concurrency) while still sending stale booleans
+        let mut second_save = persisted.clone();
+        second_save.task_concurrency = 5;
+        second_save.download_video = true;
+        second_save.download_audio = true;
+        second_save.apply_save_normalization();
+        persisted = second_save;
+
+        assert_eq!(persisted.task_concurrency, 5);
+        assert_eq!(
+            persisted.download_mode,
+            DownloadMode::AudioOnly,
+            "download_mode must remain AudioOnly and never silently roll back"
+        );
+        assert!(!persisted.download_video);
+        assert!(persisted.download_audio);
+    }
+
+    #[test]
+    fn config_with_null_download_mode_and_audio_fields_preserves_sessdata() {
+        let json = serde_json::json!({
+            "sessdata": "keep-sessdata-on-null",
+            "download_video": false,
+            "download_audio": true,
+            "download_mode": null,
+            "audio_output_format": null,
+            "audio_mp3_bitrate": null,
+            "audio_embed_metadata": null,
+            "audio_embed_cover": null,
+            "audio_only_extra": {
+                "download_cover": null,
+                "download_subtitle": true
+            }
+        })
+        .to_string();
+
+        let config = Config::from_json_str(&json, Path::new("/tmp/app_data"));
+
+        assert_eq!(config.sessdata, "keep-sessdata-on-null");
+        assert_eq!(config.download_mode, DownloadMode::AudioOnly);
+        assert!(!config.download_video);
+        assert!(config.download_audio);
+        assert_eq!(config.audio_output_format, AudioOutputFormat::Mp3);
+        assert_eq!(config.audio_mp3_bitrate, AudioBitrate::K320);
+        assert!(config.audio_embed_metadata);
+        assert!(config.audio_embed_cover);
+        assert!(!config.audio_only_extra.download_cover);
+        assert!(config.audio_only_extra.download_subtitle);
     }
 }

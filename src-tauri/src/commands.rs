@@ -11,6 +11,7 @@ use tracing::instrument;
 
 use crate::{
     config::Config,
+    downloader::download_progress::RevealOutputPlan,
     errors::{CommandError, CommandResult},
     extensions::AppHandleExt,
     logger,
@@ -80,7 +81,7 @@ pub fn save_config(app: AppHandle, mut config: Config) -> CommandResult<()> {
     {
         // 包裹在大括号中，以便自动释放写锁
         let mut config_state = config_state.write();
-        config.reconcile_download_mode(&config_state);
+        config.apply_save_normalization();
         *config_state = config;
         config_state
             .save(&app)
@@ -433,7 +434,7 @@ pub fn reveal_task_output(
     task_id: String,
 ) -> CommandResult<RevealTaskOutputResult> {
     let download_manager = app.get_download_manager();
-    let (episode_dir, output_path, expected_filename) = {
+    let plan = {
         let tasks = download_manager.download_tasks.read();
         let task = tasks.get(&task_id).ok_or_else(|| {
             CommandError::from(
@@ -442,32 +443,33 @@ pub fn reveal_task_output(
             )
         })?;
         let progress = task.progress.read();
-        let (output_path, expected_filename) = progress.resolve_output_file();
-        (progress.episode_dir.clone(), output_path, expected_filename)
+        progress
+            .plan_reveal_task_output()
+            .map_err(|err| CommandError::from("打开输出文件失败", err))?
     };
 
-    if output_path.is_file() {
-        app.opener()
-            .reveal_item_in_dir(&output_path)
-            .wrap_err(format!("在文件管理器中打开`{}`失败", output_path.display()))
-            .map_err(|err| CommandError::from("在文件管理器中打开输出文件失败", err))?;
-        return Ok(RevealTaskOutputResult::Revealed {
-            filename: expected_filename,
-        });
+    match plan {
+        RevealOutputPlan::RevealFile { path, filename } => {
+            app.opener()
+                .reveal_item_in_dir(&path)
+                .wrap_err(format!("在文件管理器中打开`{}`失败", path.display()))
+                .map_err(|err| CommandError::from("在文件管理器中打开输出文件失败", err))?;
+            Ok(RevealTaskOutputResult::Revealed { filename })
+        }
+        RevealOutputPlan::OpenDir {
+            dir,
+            expected_filename,
+        } => {
+            app.opener()
+                .open_path(dir.to_string_lossy().into_owned(), None::<String>)
+                .wrap_err(format!("在文件管理器中打开目录`{}`失败", dir.display()))
+                .map_err(|err| CommandError::from("在文件管理器中打开输出目录失败", err))?;
+            Ok(RevealTaskOutputResult::MissingOpenedDir { expected_filename })
+        }
+        RevealOutputPlan::DirMissing { expected_filename } => {
+            Ok(RevealTaskOutputResult::DirMissing { expected_filename })
+        }
     }
-
-    if episode_dir.is_dir() {
-        app.opener()
-            .open_path(episode_dir.to_string_lossy().into_owned(), None::<String>)
-            .wrap_err(format!(
-                "在文件管理器中打开目录`{}`失败",
-                episode_dir.display()
-            ))
-            .map_err(|err| CommandError::from("在文件管理器中打开输出目录失败", err))?;
-        return Ok(RevealTaskOutputResult::MissingOpenedDir { expected_filename });
-    }
-
-    Ok(RevealTaskOutputResult::DirMissing { expected_filename })
 }
 
 #[tauri::command(async)]

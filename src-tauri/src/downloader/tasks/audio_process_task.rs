@@ -29,8 +29,9 @@ use crate::{
 };
 
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(250);
+const MAX_STDERR_BYTES: u64 = 64 * 1024;
 
-#[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(default)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct AudioProcessTask {
@@ -43,6 +44,22 @@ pub struct AudioProcessTask {
     pub output_filename: Option<String>,
     pub skipped: bool,
     pub completed: bool,
+}
+
+impl Default for AudioProcessTask {
+    fn default() -> Self {
+        Self {
+            selected: false,
+            output_format: AudioOutputFormat::default(),
+            mp3_bitrate: AudioBitrate::default(),
+            embed_metadata: true,
+            embed_cover: true,
+            actual_output_format: None,
+            output_filename: None,
+            skipped: false,
+            completed: false,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -108,6 +125,12 @@ pub struct FfmpegJobError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioProcessOutcome {
+    Completed,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InterruptKind {
     Paused,
     Cancelled,
@@ -144,9 +167,9 @@ impl AudioProcessTask {
         download_task: &Arc<DownloadTask>,
         progress: &mut DownloadProgress,
         cover_path: Option<&Path>,
-    ) -> eyre::Result<()> {
+    ) -> eyre::Result<AudioProcessOutcome> {
         if !self.selected || self.completed || self.skipped {
-            return Ok(());
+            return Ok(AudioProcessOutcome::Completed);
         }
 
         let audio_quality = progress.audio_task.audio_quality;
@@ -176,7 +199,7 @@ impl AudioProcessTask {
                 p.audio_process_task.output_filename = Some(final_filename);
                 p.audio_process_task.completed = true;
             });
-            return Ok(());
+            return Ok(AudioProcessOutcome::Completed);
         }
 
         let ffmpeg_program = utils::get_ffmpeg_program().wrap_err("获取FFmpeg程序路径失败")?;
@@ -201,7 +224,7 @@ impl AudioProcessTask {
             metadata.as_ref(),
         );
 
-        let duration_us = progress.duration.saturating_mul(1_000_000);
+        let duration_us = progress.effective_audio_duration_us();
         let job = FfmpegAudioJob {
             ffmpeg_program,
             input_path,
@@ -222,13 +245,13 @@ impl AudioProcessTask {
                 tokio::select! {
                     res = state_receiver.changed() => {
                         if res.is_err() {
-                            return Ok(());
+                            return Ok(AudioProcessOutcome::Interrupted);
                         }
                         continue;
                     }
-                    _ = cancel_receiver.changed() => return Ok(()),
-                    _ = delete_receiver.changed() => return Ok(()),
-                    _ = restart_receiver.changed() => return Ok(()),
+                    _ = cancel_receiver.changed() => return Ok(AudioProcessOutcome::Interrupted),
+                    _ = delete_receiver.changed() => return Ok(AudioProcessOutcome::Interrupted),
+                    _ = restart_receiver.changed() => return Ok(AudioProcessOutcome::Interrupted),
                 }
             }
 
@@ -243,6 +266,13 @@ impl AudioProcessTask {
             let watcher_tx = interrupt_tx.clone();
 
             let _watcher_guard = AbortOnDrop(tokio::spawn(async move {
+                // Immediately check current state before awaiting `changed()` so a `Paused`
+                // transition that occurred before `subscribe()` is never missed (B-4b).
+                if *watcher_state.borrow() != DownloadTaskState::Downloading {
+                    *reason_clone.lock() = Some(InterruptKind::Paused);
+                    let _ = watcher_tx.send(true);
+                    return;
+                }
                 loop {
                     tokio::select! {
                         res = watcher_state.changed() => {
@@ -310,7 +340,7 @@ impl AudioProcessTask {
                         p.audio_process_task.output_filename = Some(final_filename);
                         p.audio_process_task.completed = true;
                     });
-                    return Ok(());
+                    return Ok(AudioProcessOutcome::Completed);
                 }
                 Ok(FfmpegJobOutcome::Interrupted) => {
                     let kind = *interrupt_reason.lock();
@@ -319,7 +349,7 @@ impl AudioProcessTask {
                         continue;
                     }
                     tracing::debug!("音频后处理因任务取消/删除/重来而中止");
-                    return Ok(());
+                    return Ok(AudioProcessOutcome::Interrupted);
                 }
                 Err(err) => {
                     let fail_reason = TaskFailReason::TranscodeFailed {
@@ -356,39 +386,41 @@ pub fn bitrate_arg(bitrate: AudioBitrate) -> &'static str {
     }
 }
 
+fn sanitize_metadata_value(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| c != '\0')
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 pub fn extract_audio_metadata(progress: &DownloadProgress) -> AudioMetadataTags {
-    let trimmed_part = progress
+    let part = progress
         .part_title
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let trimmed_episode = progress.episode_title.trim();
-    let trimmed_collection = progress.collection_title.trim();
-    let trimmed_fav = progress
+        .and_then(sanitize_metadata_value);
+    let episode = sanitize_metadata_value(&progress.episode_title);
+    let collection = sanitize_metadata_value(&progress.collection_title);
+    let fav = progress
         .fav_title
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let trimmed_up = progress
+        .and_then(sanitize_metadata_value);
+    let up = progress
         .up_name
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .and_then(sanitize_metadata_value);
 
-    let title = trimmed_part
-        .or((!trimmed_episode.is_empty()).then_some(trimmed_episode))
-        .map(str::to_string);
-    let artist = trimmed_up.map(str::to_string);
-    let album = trimmed_fav
-        .or((!trimmed_collection.is_empty()).then_some(trimmed_collection))
-        .or_else(|| {
-            if trimmed_part.is_some() && !trimmed_episode.is_empty() {
-                Some(trimmed_episode)
-            } else {
-                None
-            }
-        })
-        .map(str::to_string);
+    let title = part.clone().or_else(|| episode.clone());
+    let artist = up;
+    let album = fav
+        .or(collection)
+        .or_else(|| if part.is_some() { episode } else { None });
     let track = progress
         .part_order
         .filter(|&n| n > 0)
@@ -521,9 +553,9 @@ fn push_metadata_args(args: &mut Vec<OsString>, metadata: Option<&AudioMetadataT
     ];
 
     for (key, value) in pairs {
-        if let Some(value) = value.filter(|v| !v.is_empty()) {
+        if let Some(sanitized) = value.and_then(sanitize_metadata_value) {
             args.push(OsString::from("-metadata"));
-            args.push(OsString::from(format!("{key}={value}")));
+            args.push(OsString::from(format!("{key}={sanitized}")));
         }
     }
 }
@@ -569,13 +601,10 @@ fn extract_concise_stderr(stderr: &str, status_fallback: &str) -> String {
     }
 }
 
+/// Atomically replace `final_path` with `tmp_path` without pre-deleting `final_path`.
+/// Both POSIX `rename` and Windows `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` (used by
+/// `std::fs::rename`) overwrite the target safely without risking data loss on failure.
 fn replace_file(tmp_path: &Path, final_path: &Path) -> std::io::Result<()> {
-    #[cfg(target_os = "windows")]
-    {
-        if final_path.exists() {
-            std::fs::remove_file(final_path)?;
-        }
-    }
     std::fs::rename(tmp_path, final_path)
 }
 
@@ -592,6 +621,8 @@ where
         return Ok(FfmpegJobOutcome::Interrupted);
     }
 
+    // Declare tmp_guard BEFORE child/handles so on any exit path child is terminated and
+    // waited before tmp_guard attempts to unlink the file (critical for Windows file locks).
     let mut tmp_guard = TempFileGuard::new(job.tmp_output_path.clone());
 
     let mut command = Command::new(&job.ffmpeg_program);
@@ -614,13 +645,14 @@ where
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    let stderr_handle = tokio::spawn(async move {
+    let mut stderr_guard = AbortOnDrop(tokio::spawn(async move {
         let mut buf = Vec::new();
-        if let Some(mut stderr) = stderr {
-            let _ = stderr.read_to_end(&mut buf).await;
+        if let Some(stderr) = stderr {
+            let mut limited = stderr.take(MAX_STDERR_BYTES);
+            let _ = limited.read_to_end(&mut buf).await;
         }
         String::from_utf8_lossy(&buf).into_owned()
-    });
+    }));
 
     let mut last_emit: Option<Instant> = None;
 
@@ -633,7 +665,6 @@ where
                     if res.is_err() || *interrupt_rx.borrow() {
                         let _ = child.kill().await;
                         let _ = child.wait().await;
-                        stderr_handle.abort();
                         return Ok(FfmpegJobOutcome::Interrupted);
                     }
                 }
@@ -661,7 +692,6 @@ where
             if res.is_err() || *interrupt_rx.borrow() {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                stderr_handle.abort();
                 return Ok(FfmpegJobOutcome::Interrupted);
             }
             child.wait().await.map_err(|err| FfmpegJobError {
@@ -675,7 +705,7 @@ where
         }
     };
 
-    let stderr_text = stderr_handle.await.unwrap_or_default();
+    let stderr_text = (&mut stderr_guard.0).await.unwrap_or_default();
 
     if !status.success() {
         let fallback = format!("FFmpeg退出异常: {status}");
@@ -787,6 +817,58 @@ mod tests {
         let tags2 = extract_audio_metadata(&progress);
         assert_eq!(tags2.artist, None);
         assert_eq!(tags2.track.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn default_audio_process_task_aligns_embed_flags_and_is_completed() {
+        let task = AudioProcessTask::default();
+        assert!(!task.selected);
+        assert!(task.embed_metadata);
+        assert!(task.embed_cover);
+        assert_eq!(task.output_format, AudioOutputFormat::Mp3);
+        assert_eq!(task.mp3_bitrate, AudioBitrate::K320);
+        assert!(task.is_completed());
+    }
+
+    #[test]
+    fn needs_ffmpeg_fast_path_for_original_without_metadata_or_cover() {
+        let mut task = AudioProcessTask {
+            selected: true,
+            output_format: AudioOutputFormat::Original,
+            embed_metadata: false,
+            embed_cover: false,
+            ..Default::default()
+        };
+        assert!(!task.needs_ffmpeg(AudioQuality::Audio192K));
+
+        // Enabling either metadata or cover requires FFmpeg
+        task.embed_metadata = true;
+        assert!(task.needs_ffmpeg(AudioQuality::Audio192K));
+        task.embed_metadata = false;
+        task.embed_cover = true;
+        assert!(task.needs_ffmpeg(AudioQuality::Audio192K));
+
+        // Dolby Atmos with MP3 requested falls back to Original; without metadata/cover it's a fast path
+        task.output_format = AudioOutputFormat::Mp3;
+        task.embed_cover = false;
+        assert!(!task.needs_ffmpeg(AudioQuality::AudioDolby));
+        assert!(task.needs_ffmpeg(AudioQuality::Audio192K));
+    }
+
+    #[test]
+    fn extract_audio_metadata_sanitizes_nul_and_newlines() {
+        let progress = DownloadProgress {
+            episode_title: "Line1\nLine2\r\nLine3\0Hidden".to_string(),
+            collection_title: "Album\0Name\rTest".to_string(),
+            up_name: Some("Author\nName\0".to_string()),
+            episode_order: 1,
+            ..Default::default()
+        };
+        let tags = extract_audio_metadata(&progress);
+        assert_eq!(tags.title.as_deref(), Some("Line1 Line2  Line3Hidden"));
+        assert_eq!(tags.album.as_deref(), Some("AlbumName Test"));
+        assert_eq!(tags.artist.as_deref(), Some("Author Name"));
+        assert!(!tags.title.as_deref().unwrap().contains('\0'));
     }
 
     #[test]
@@ -953,6 +1035,41 @@ mod tests {
             std::fs::write(path, png).expect("write png");
         }
 
+        // Minimal valid 2x2 VP8 lossy WebP image (even dimensions for yuvj420p; zero external tools needed)
+        const EMBEDDED_WEBP_B64: &str = "UklGRj4AAABXRUJQVlA4IDIAAADwAQCdASoCAAIAAUAmJaACdLoB+AAETAAA/vNpl/5glfkG7UP/0uD9Lg/S4P/SkAAAAA==";
+
+        // Minimal valid 1-frame 48kHz stereo E-AC-3 in MP4 (1,112 bytes; zero external ffmpeg needed)
+        const EMBEDDED_EAC3_MP4_B64: &str = concat!(
+            "AAAAIGZ0eXBpc29tAAACAGlzb21kYnkxaXNvMm1wNDEAAAAIZnJlZQAAAYhtZGF0C3cAvzSHwAAg",
+            "AAAARwAABAQEAQEBAY+fPnz58+fPnz59/zq+fPnz58+fPnx/zq+fPnz58+fPnwAAAAAAB3jx48d3",
+            "d3d3AAAAAAAAAAAADWta1rWta+fAAAAAA7x48eO7u7u7gAAAAAAAAAAAAAAAAAADvHjx47u7u7uA",
+            "AAAAAAAAAAAGta1rWta18+AAAAAB3jx48d3d3d3AAAAAAAAAAAAAAAAAAAHePHjx3d3d3cAAAAAA",
+            "AAAAAANa1rWta1r58AAAAADvHjx47u7u7uAAAAAAAAAAAAAAAAAAAO8ePHju7u7u4AAAAAAAAAAA",
+            "Aa1rWta1rXz4AAAAAHePHjx3d3d3cAAAAAAAAAAAAAAAAAAAd48ePHd3d3dwAAAAAAAAAAAA1rWt",
+            "a1rWvnwAAAAAO8ePHju7u7u4AAAAAAAAAAAAAAAAAAA7x48eO7u7u7gAAAAAAAAAAABrWta1rWtf",
+            "PgAAAAAd48ePHd3d3dwAAAAAAAAAAAAAAAAAAAAAABqvAAACqG1vb3YAAABsbXZoZAAAAAAAAAAA",
+            "AAAAAAAAA+gAAAAbAAEAAAEAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAA",
+            "AAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAHSdHJhawAAAFx0a2hkAAAAAwAA",
+            "AAAAAAAAAAAAAQAAAAAAAAAbAAAAAAAAAAAAAAABAQAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAA",
+            "AAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAJGVkdHMAAAAcZWxzdAAAAAAAAAABAAAAGgAAAQAAAQAA",
+            "AAABSm1kaWEAAAAgbWRoZAAAAAAAAAAAAAAAAAAAu4AAAAYAVcQAAAAAAC1oZGxyAAAAAAAAAABz",
+            "b3VuAAAAAAAAAAAAAAAAU291bmRIYW5kbGVyAAAAAPVtaW5mAAAAEHNtaGQAAAAAAAAAAAAAACRk",
+            "aW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAALlzdGJsAAAAVXN0c2QAAAAAAAAAAQAA",
+            "AEVlYy0zAAAAAAAAAAEAAAAAAAAAAAACABAAAAAAu4AAAAAAAA1kZWMzAwAgBAAAAAAUYnRydAAA",
+            "AAAAAXcAAAF3AAAAABhzdHRzAAAAAAAAAAEAAAABAAAGAAAAABxzdHNjAAAAAAAAAAEAAAABAAAA",
+            "AQAAAAEAAAAUc3RzegAAAAAAAAGAAAAAAQAAABRzdGNvAAAAAAAAAAEAAAAwAAAAYnVkdGEAAABa",
+            "bWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAbWRpcmFwcGwAAAAAAAAAAAAAAAAtaWxzdAAAACWpdG9v",
+            "AAAAHWRhdGEAAAABAAAAAExhdmY2Mi4xMi4xMDE="
+        );
+
+        fn write_embedded_base64(path: &Path, b64: &str) {
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .expect("decode embedded fixture base64");
+            std::fs::write(path, bytes).expect("write embedded fixture");
+        }
+
         fn make_m4a_with_afconvert(wav_path: &Path, out_m4a: &Path, data_format: &str) {
             let status = StdCommand::new("/usr/bin/afconvert")
                 .args(["-f", "m4af", "-d", data_format])
@@ -964,27 +1081,6 @@ mod tests {
                 status.success(),
                 "afconvert failed for format {data_format}"
             );
-        }
-
-        fn make_eac3_m4a_with_system_ffmpeg(wav_path: &Path, out_m4a: &Path) -> bool {
-            let candidates = [
-                "ffmpeg",
-                "/opt/homebrew/bin/ffmpeg",
-                "/usr/local/bin/ffmpeg",
-            ];
-            for bin in candidates {
-                if let Ok(status) = StdCommand::new(bin)
-                    .args(["-y", "-loglevel", "error", "-i"])
-                    .arg(wav_path)
-                    .args(["-c:a", "eac3", "-b:a", "192k", "-f", "mp4"])
-                    .arg(out_m4a)
-                    .status()
-                    && status.success()
-                {
-                    return true;
-                }
-            }
-            false
         }
 
         fn sample_tags() -> AudioMetadataTags {
@@ -1088,15 +1184,10 @@ mod tests {
             assert!(std::fs::metadata(&hires_m4a).unwrap().len() > 0);
             assert!(!hires_tmp.exists());
 
-            // 2. Dolby Atmos E-AC-3 in MP4
-            let dolby_wav = dir.path().join("dolby.wav");
+            // 2. Dolby Atmos E-AC-3 in MP4 (using embedded fixture; no system ffmpeg needed)
             let dolby_m4a = dir.path().join("dolby.m4a");
             let dolby_tmp = dir.path().join("dolby.tmp.m4a");
-            write_test_wav(&dolby_wav, 48000, 16, 1);
-            assert!(
-                make_eac3_m4a_with_system_ffmpeg(&dolby_wav, &dolby_m4a),
-                "system ffmpeg required to synthesize E-AC-3 test input"
-            );
+            write_embedded_base64(&dolby_m4a, EMBEDDED_EAC3_MP4_B64);
 
             let dolby_args = build_ffmpeg_audio_args(
                 &dolby_m4a,
@@ -1249,14 +1340,63 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn real_ffmpeg_interruption_retains_m4a_and_cleans_tmp() {
-            let dir = TempDirGuard::new("interrupt");
+        async fn real_ffmpeg_mp3_with_embedded_webp_and_misnamed_jpg_cover() {
+            let dir = TempDirGuard::new("webp-cover");
             let wav = dir.path().join("src.wav");
+            write_test_wav(&wav, 44100, 16, 1);
+
+            for (name, cover_name) in [("webp", "cover.webp"), ("misnamed", "cover_webp.jpg")] {
+                let input_m4a = dir.path().join(format!("{name}.m4a"));
+                let cover_path = dir.path().join(cover_name);
+                let tmp_mp3 = dir.path().join(format!("{name}.tmp.mp3"));
+                let final_mp3 = dir.path().join(format!("{name}.mp3"));
+
+                make_m4a_with_afconvert(&wav, &input_m4a, "aac");
+                write_embedded_base64(&cover_path, EMBEDDED_WEBP_B64);
+
+                let tags = sample_tags();
+                let args = build_ffmpeg_audio_args(
+                    &input_m4a,
+                    Some(&cover_path),
+                    &tmp_mp3,
+                    AudioOutputFormat::Mp3,
+                    AudioBitrate::K192,
+                    AudioQuality::Audio192K,
+                    Some(&tags),
+                );
+                let job = FfmpegAudioJob {
+                    ffmpeg_program: sidecar_ffmpeg_path(),
+                    input_path: input_m4a.clone(),
+                    tmp_output_path: tmp_mp3.clone(),
+                    final_output_path: final_mp3.clone(),
+                    ext: "mp3",
+                    args,
+                    duration_us: 1_000_000,
+                };
+                let (_tx, mut rx) = watch::channel(false);
+                let outcome = run_ffmpeg_audio_job(&job, |_| {}, &mut rx)
+                    .await
+                    .expect("mp3 transcode with WebP cover should succeed");
+                assert_eq!(outcome, FfmpegJobOutcome::Completed);
+                assert!(final_mp3.is_file());
+                let bytes = std::fs::read(&final_mp3).unwrap();
+                assert_eq!(&bytes[0..5], b"ID3\x03\x00");
+                assert!(bytes.windows(4).any(|w| w == b"APIC"));
+                assert!(!input_m4a.exists());
+            }
+        }
+
+        #[tokio::test]
+        async fn real_ffmpeg_interruption_retains_m4a_and_cleans_tmp() {
+            let dir = TempDirGuard::new("interrupt-real");
+            let wav = dir.path().join("src_long.wav");
             let input_m4a = dir.path().join("track.m4a");
             let tmp_mp3 = dir.path().join("track.tmp.mp3");
             let final_mp3 = dir.path().join("track.mp3");
 
-            write_test_wav(&wav, 44100, 16, 1);
+            // 60-second audio input so real FFmpeg MP3 320k transcode stays running long enough
+            // to be actively interrupted mid-flight (M-7).
+            write_test_wav(&wav, 44100, 16, 60);
             make_m4a_with_afconvert(&wav, &input_m4a, "aac");
 
             let args = build_ffmpeg_audio_args(
@@ -1275,21 +1415,38 @@ mod tests {
                 final_output_path: final_mp3.clone(),
                 ext: "mp3",
                 args,
-                duration_us: 1_000_000,
+                duration_us: 60_000_000,
             };
 
-            let (_tx, mut rx) = watch::channel(true);
-            let outcome = run_ffmpeg_audio_job(&job, |_| {}, &mut rx)
+            let (tx, mut rx) = watch::channel(false);
+            let tmp_poll = tmp_mp3.clone();
+            let handle =
+                tokio::spawn(async move { run_ffmpeg_audio_job(&job, |_| {}, &mut rx).await });
+
+            // Wait until FFmpeg has actually started and created tmp_mp3 before cancelling
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !tmp_poll.exists() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            assert!(
+                tmp_poll.exists(),
+                "FFmpeg should have spawned and created temporary output before cancellation"
+            );
+
+            tx.send(true).expect("send interrupt signal");
+            let outcome = handle
                 .await
+                .expect("join runner")
                 .expect("interrupted job should return Ok(Interrupted)");
+
             assert_eq!(outcome, FfmpegJobOutcome::Interrupted);
             assert!(
                 input_m4a.is_file(),
-                "original .m4a MUST be retained on interruption"
+                "original .m4a MUST be retained on active interruption"
             );
             assert!(
                 !tmp_mp3.exists(),
-                "temp file MUST be deleted on interruption"
+                "temp file MUST be deleted after killing FFmpeg"
             );
             assert!(!final_mp3.exists());
         }
