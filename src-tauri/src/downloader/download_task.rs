@@ -51,8 +51,13 @@ impl DownloadTask {
                     );
                     let _enter = span.enter();
 
-                    let progress = match DownloadProgress::from_normal(app, &params.info, aid, cid)
-                    {
+                    let progress = match DownloadProgress::from_normal(
+                        app,
+                        &params.info,
+                        aid,
+                        cid,
+                        params.fav_title.clone(),
+                    ) {
                         Ok(progress) => progress,
                         Err(err) => {
                             let err_title = "创建普通视频的下载进度失败";

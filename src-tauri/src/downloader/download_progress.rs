@@ -13,13 +13,14 @@ use tracing::instrument;
 use uuid::Uuid;
 
 use crate::{
-    config::Config,
+    config::{AudioOutputFormat, Config, DownloadMode},
     downloader::{
         download_task::DownloadTask,
         tasks::{
-            audio_task::AudioTask, cover_task::CoverTask, danmaku_task::DanmakuTask,
-            json_task::JsonTask, nfo_task::NfoTask, subtitle_task::SubtitleTask,
-            video_process_task::VideoProcessTask, video_task::VideoTask,
+            audio_process_task::AudioProcessTask, audio_task::AudioTask, cover_task::CoverTask,
+            danmaku_task::DanmakuTask, json_task::JsonTask, nfo_task::NfoTask,
+            subtitle_task::SubtitleTask, video_process_task::VideoProcessTask,
+            video_task::VideoTask,
         },
     },
     events::DownloadEvent,
@@ -33,6 +34,9 @@ use crate::{
         cheese_info::CheeseInfo,
         codec_type::CodecType,
         normal_info::{NormalInfo, UgcSeason},
+        restart_download_task_params::RestartDownloadTaskParams,
+        task_fail_reason::TaskFailReason,
+        task_notice::TaskNotice,
         video_quality::VideoQuality,
     },
 };
@@ -63,6 +67,7 @@ pub struct DownloadProgress {
     pub video_task: VideoTask,
     pub audio_task: AudioTask,
     pub video_process_task: VideoProcessTask,
+    pub audio_process_task: AudioProcessTask,
     pub subtitle_task: SubtitleTask,
     pub danmaku_task: DanmakuTask,
     pub cover_task: CoverTask,
@@ -72,6 +77,9 @@ pub struct DownloadProgress {
     pub completed_ts: Option<u64>,
     pub is_drm: bool,
     pub is_preview: bool,
+    pub fail_reason: Option<TaskFailReason>,
+    pub notices: Vec<TaskNotice>,
+    pub fav_title: Option<String>,
 }
 
 impl DownloadProgress {
@@ -81,13 +89,14 @@ impl DownloadProgress {
         info: &NormalInfo,
         aid: i64,
         cid: Option<i64>,
+        fav_title: Option<String>,
     ) -> eyre::Result<Vec<Self>> {
         let config = app.get_config().read().clone();
 
         if let Some(ugc_season) = &info.ugc_season {
-            create_normal_progresses_for_season(ugc_season, info, aid, cid, &config)
+            create_normal_progresses_for_season(ugc_season, info, aid, cid, &config, fav_title)
         } else {
-            create_normal_progresses_for_single(info, cid, &config)
+            create_normal_progresses_for_single(info, cid, &config, fav_title)
         }
     }
 
@@ -138,6 +147,7 @@ impl DownloadProgress {
             video_task: tasks.video,
             audio_task: tasks.audio,
             video_process_task: tasks.video_process,
+            audio_process_task: tasks.audio_process,
             danmaku_task: tasks.danmaku,
             subtitle_task: tasks.subtitle,
             cover_task: tasks.cover,
@@ -147,6 +157,9 @@ impl DownloadProgress {
             completed_ts: None,
             is_drm: false,
             is_preview: false,
+            fail_reason: None,
+            notices: Vec::new(),
+            fav_title: None,
         };
 
         Ok(progress)
@@ -188,6 +201,7 @@ impl DownloadProgress {
             video_task: tasks.video,
             audio_task: tasks.audio,
             video_process_task: tasks.video_process,
+            audio_process_task: tasks.audio_process,
             danmaku_task: tasks.danmaku,
             subtitle_task: tasks.subtitle,
             cover_task: tasks.cover,
@@ -197,6 +211,9 @@ impl DownloadProgress {
             completed_ts: None,
             is_drm: false,
             is_preview: false,
+            fail_reason: None,
+            notices: Vec::new(),
+            fav_title: None,
         };
 
         Ok(progress)
@@ -478,6 +495,7 @@ impl DownloadProgress {
         self.video_task.is_completed()
             && self.audio_task.is_completed()
             && self.video_process_task.is_completed()
+            && self.audio_process_task.is_completed()
             && self.danmaku_task.is_completed()
             && self.subtitle_task.is_completed()
             && self.cover_task.is_completed()
@@ -489,11 +507,110 @@ impl DownloadProgress {
         self.video_task.mark_uncompleted();
         self.audio_task.mark_uncompleted();
         self.video_process_task.mark_uncompleted();
+        self.audio_process_task.mark_uncompleted();
         self.danmaku_task.mark_uncompleted();
         self.subtitle_task.mark_uncompleted();
         self.cover_task.mark_uncompleted();
         self.nfo_task.mark_uncompleted();
         self.json_task.mark_uncompleted();
+        self.fail_reason = None;
+        self.notices.clear();
+    }
+
+    pub fn target_audio_ext(&self) -> &'static str {
+        if self.audio_task.audio_quality == AudioQuality::AudioDolby {
+            return "m4a";
+        }
+        let effective_format = self
+            .audio_process_task
+            .actual_output_format
+            .unwrap_or(self.audio_process_task.output_format);
+        match effective_format {
+            AudioOutputFormat::Original => "m4a",
+            AudioOutputFormat::Mp3 => "mp3",
+            AudioOutputFormat::Flac => "flac",
+        }
+    }
+
+    pub fn resolve_output_file(&self) -> (PathBuf, String) {
+        let filename = if let Some(output_filename) = self
+            .audio_process_task
+            .output_filename
+            .as_deref()
+            .filter(|name| !name.is_empty())
+        {
+            output_filename.to_string()
+        } else if !self.video_task.selected && self.audio_task.selected {
+            if self.audio_process_task.selected {
+                format!("{}.{}", self.filename, self.target_audio_ext())
+            } else {
+                format!("{}.m4a", self.filename)
+            }
+        } else {
+            format!("{}.mp4", self.filename)
+        };
+
+        (self.episode_dir.join(&filename), filename)
+    }
+
+    pub fn apply_restart_params(&mut self, params: &RestartDownloadTaskParams) {
+        let (video_selected, audio_selected, is_audio_only) = match params.download_mode {
+            Some(DownloadMode::VideoAndAudio) => (true, true, false),
+            Some(DownloadMode::VideoOnly) => (true, false, false),
+            Some(DownloadMode::AudioOnly) => (false, true, true),
+            None => (
+                params.video_task_selected,
+                params.audio_task_selected,
+                !params.video_task_selected && params.audio_task_selected,
+            ),
+        };
+
+        self.video_task.selected = video_selected;
+        self.audio_task.selected = audio_selected;
+
+        if is_audio_only {
+            self.video_process_task.merge_selected = false;
+            self.video_process_task.embed_chapter_selected = false;
+            self.video_process_task.embed_skip_selected = false;
+        } else {
+            self.video_process_task.merge_selected =
+                params.merge_selected && video_selected && audio_selected;
+            self.video_process_task.embed_chapter_selected =
+                params.embed_chapter_selected && video_selected;
+            self.video_process_task.embed_skip_selected =
+                params.embed_skip_selected && video_selected;
+        }
+
+        self.audio_process_task.selected = is_audio_only;
+        if let Some(output_format) = params.audio_output_format {
+            self.audio_process_task.output_format = output_format;
+        }
+        if let Some(mp3_bitrate) = params.audio_mp3_bitrate {
+            self.audio_process_task.mp3_bitrate = mp3_bitrate;
+        }
+        if let Some(embed_metadata) = params.audio_embed_metadata {
+            self.audio_process_task.embed_metadata = embed_metadata;
+        }
+        if let Some(embed_cover) = params.audio_embed_cover {
+            self.audio_process_task.embed_cover = embed_cover;
+        }
+        self.audio_process_task.actual_output_format = None;
+        self.audio_process_task.output_filename = None;
+
+        self.subtitle_task.selected = params.subtitle_task_selected;
+        self.danmaku_task.xml_selected = params.xml_danmaku_selected;
+        self.danmaku_task.ass_selected = params.ass_danmaku_selected;
+        self.danmaku_task.json_selected = params.json_danmaku_selected;
+        self.cover_task.selected = params.cover_task_selected;
+        self.nfo_task.selected = params.nfo_task_selected;
+        self.json_task.selected = params.json_task_selected;
+
+        self.video_task.video_quality = params.video_quality;
+        self.video_task.codec_type = params.codec_type;
+        self.audio_task.audio_quality = params.audio_quality;
+
+        self.fail_reason = None;
+        self.notices.clear();
     }
 }
 
@@ -503,6 +620,7 @@ fn create_normal_progresses_for_single(
     info: &NormalInfo,
     cid: Option<i64>,
     config: &Config,
+    fav_title: Option<String>,
 ) -> eyre::Result<Vec<DownloadProgress>> {
     let tasks = Tasks::new(config, &info.pic);
 
@@ -535,6 +653,7 @@ fn create_normal_progresses_for_single(
             video_task: tasks.video,
             audio_task: tasks.audio,
             video_process_task: tasks.video_process,
+            audio_process_task: tasks.audio_process,
             danmaku_task: tasks.danmaku,
             subtitle_task: tasks.subtitle,
             cover_task: tasks.cover,
@@ -544,6 +663,9 @@ fn create_normal_progresses_for_single(
             completed_ts: None,
             is_drm: false,
             is_preview: false,
+            fail_reason: None,
+            notices: Vec::new(),
+            fav_title,
         };
 
         return Ok(vec![progress]);
@@ -573,6 +695,7 @@ fn create_normal_progresses_for_single(
             video_task: tasks.video,
             audio_task: tasks.audio,
             video_process_task: tasks.video_process,
+            audio_process_task: tasks.audio_process,
             danmaku_task: tasks.danmaku,
             subtitle_task: tasks.subtitle,
             cover_task: tasks.cover,
@@ -582,6 +705,9 @@ fn create_normal_progresses_for_single(
             completed_ts: None,
             is_drm: false,
             is_preview: false,
+            fail_reason: None,
+            notices: Vec::new(),
+            fav_title,
         };
 
         return Ok(vec![progress]);
@@ -611,6 +737,7 @@ fn create_normal_progresses_for_single(
             video_task: tasks.video.clone(),
             audio_task: tasks.audio.clone(),
             video_process_task: tasks.video_process.clone(),
+            audio_process_task: tasks.audio_process.clone(),
             danmaku_task: tasks.danmaku.clone(),
             subtitle_task: tasks.subtitle.clone(),
             cover_task: tasks.cover.clone(),
@@ -620,6 +747,9 @@ fn create_normal_progresses_for_single(
             completed_ts: None,
             is_drm: false,
             is_preview: false,
+            fail_reason: None,
+            notices: Vec::new(),
+            fav_title: fav_title.clone(),
         };
 
         progresses.push(progress);
@@ -635,6 +765,7 @@ fn create_normal_progresses_for_season(
     aid: i64,
     cid: Option<i64>,
     config: &Config,
+    fav_title: Option<String>,
 ) -> eyre::Result<Vec<DownloadProgress>> {
     let section_index = ugc_season
         .sections
@@ -682,6 +813,7 @@ fn create_normal_progresses_for_season(
             video_task: tasks.video,
             audio_task: tasks.audio,
             video_process_task: tasks.video_process,
+            audio_process_task: tasks.audio_process,
             danmaku_task: tasks.danmaku,
             subtitle_task: tasks.subtitle,
             cover_task: tasks.cover,
@@ -691,6 +823,9 @@ fn create_normal_progresses_for_season(
             completed_ts: None,
             is_drm: false,
             is_preview: false,
+            fail_reason: None,
+            notices: Vec::new(),
+            fav_title,
         };
 
         return Ok(vec![progress]);
@@ -720,6 +855,7 @@ fn create_normal_progresses_for_season(
             video_task: tasks.video,
             audio_task: tasks.audio,
             video_process_task: tasks.video_process,
+            audio_process_task: tasks.audio_process,
             danmaku_task: tasks.danmaku,
             subtitle_task: tasks.subtitle,
             cover_task: tasks.cover,
@@ -729,6 +865,9 @@ fn create_normal_progresses_for_season(
             completed_ts: None,
             is_drm: false,
             is_preview: false,
+            fail_reason: None,
+            notices: Vec::new(),
+            fav_title,
         };
 
         return Ok(vec![progress]);
@@ -759,6 +898,7 @@ fn create_normal_progresses_for_season(
             video_task: tasks.video.clone(),
             audio_task: tasks.audio.clone(),
             video_process_task: tasks.video_process.clone(),
+            audio_process_task: tasks.audio_process.clone(),
             danmaku_task: tasks.danmaku.clone(),
             subtitle_task: tasks.subtitle.clone(),
             cover_task: tasks.cover.clone(),
@@ -768,6 +908,9 @@ fn create_normal_progresses_for_season(
             completed_ts: None,
             is_drm: false,
             is_preview: false,
+            fail_reason: None,
+            notices: Vec::new(),
+            fav_title: fav_title.clone(),
         };
 
         progresses.push(progress);
@@ -779,6 +922,7 @@ struct Tasks {
     video: VideoTask,
     audio: AudioTask,
     video_process: VideoProcessTask,
+    audio_process: AudioProcessTask,
     danmaku: DanmakuTask,
     subtitle: SubtitleTask,
     cover: CoverTask,
@@ -787,9 +931,13 @@ struct Tasks {
 }
 
 impl Tasks {
+    #[allow(clippy::too_many_lines)]
     fn new(config: &Config, cover_url: &str) -> Self {
+        let is_audio_only = config.download_mode == DownloadMode::AudioOnly;
+        let (video_selected, audio_selected) = config.download_mode.to_legacy_booleans();
+
         let video = VideoTask {
-            selected: config.download_video,
+            selected: video_selected,
             url: String::new(),
             video_quality: VideoQuality::Unknown,
             codec_type: CodecType::Unknown,
@@ -800,7 +948,7 @@ impl Tasks {
         };
 
         let audio = AudioTask {
-            selected: config.download_audio,
+            selected: audio_selected,
             url: String::new(),
             audio_quality: AudioQuality::Unknown,
             content_length: 0,
@@ -809,41 +957,93 @@ impl Tasks {
             skipped: false,
         };
 
-        let video_process = VideoProcessTask {
-            merge_selected: config.auto_merge,
-            embed_chapter_selected: config.embed_chapter,
-            embed_skip_selected: config.embed_skip,
-            completed: false,
+        let video_process = if is_audio_only {
+            VideoProcessTask {
+                merge_selected: false,
+                embed_chapter_selected: false,
+                embed_skip_selected: false,
+                completed: false,
+                skipped: false,
+            }
+        } else {
+            VideoProcessTask {
+                merge_selected: config.auto_merge && video_selected && audio_selected,
+                embed_chapter_selected: config.embed_chapter && video_selected,
+                embed_skip_selected: config.embed_skip && video_selected,
+                completed: false,
+                skipped: false,
+            }
+        };
+
+        let audio_process = AudioProcessTask {
+            selected: is_audio_only,
+            output_format: config.audio_output_format,
+            mp3_bitrate: config.audio_mp3_bitrate,
+            embed_metadata: config.audio_embed_metadata,
+            embed_cover: config.audio_embed_cover,
+            actual_output_format: None,
+            output_filename: None,
             skipped: false,
+            completed: false,
+        };
+
+        let (
+            xml_selected,
+            ass_selected,
+            json_danmaku_selected,
+            subtitle_selected,
+            cover_selected,
+            nfo_selected,
+            json_selected,
+        ) = if is_audio_only {
+            (
+                config.audio_only_extra.download_xml_danmaku,
+                config.audio_only_extra.download_ass_danmaku,
+                config.audio_only_extra.download_json_danmaku,
+                config.audio_only_extra.download_subtitle,
+                config.audio_only_extra.download_cover,
+                config.audio_only_extra.download_nfo,
+                config.audio_only_extra.download_json,
+            )
+        } else {
+            (
+                config.download_xml_danmaku,
+                config.download_ass_danmaku,
+                config.download_json_danmaku,
+                config.download_subtitle,
+                config.download_cover,
+                config.download_nfo,
+                config.download_json,
+            )
         };
 
         let danmaku = DanmakuTask {
-            xml_selected: config.download_xml_danmaku,
-            ass_selected: config.download_ass_danmaku,
-            json_selected: config.download_json_danmaku,
+            xml_selected,
+            ass_selected,
+            json_selected: json_danmaku_selected,
             completed: false,
             skipped: false,
         };
 
         let subtitle = SubtitleTask {
-            selected: config.download_subtitle,
+            selected: subtitle_selected,
             completed: false,
         };
 
         let cover = CoverTask {
-            selected: config.download_cover,
+            selected: cover_selected,
             url: cover_url.to_string(),
             completed: false,
         };
 
         let nfo = NfoTask {
-            selected: config.download_nfo,
+            selected: nfo_selected,
             completed: false,
             skipped: false,
         };
 
         let json = JsonTask {
-            selected: config.download_json,
+            selected: json_selected,
             completed: false,
         };
 
@@ -851,11 +1051,318 @@ impl Tasks {
             video,
             audio,
             video_process,
+            audio_process,
             danmaku,
             subtitle,
             cover,
             nfo,
             json,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use crate::{
+        config::{AudioBitrate, AudioOnlyExtraConfig, AudioOutputFormat, Config, DownloadMode},
+        types::normal_info::{OwnerInNormal, PageInNormal},
+    };
+
+    use super::*;
+
+    #[test]
+    fn legacy_completed_task_json_deserializes_and_remains_completed() {
+        let legacy_json = serde_json::json!({
+            "task_id": "legacy-task-001",
+            "episode_type": "Normal",
+            "aid": 12345,
+            "bvid": "BV1xx411c7mD",
+            "cid": 67890,
+            "ep_id": null,
+            "duration": 180,
+            "pub_ts": 1_700_000_000,
+            "collection_title": "Test Collection",
+            "part_title": null,
+            "part_order": null,
+            "episode_title": "Test Episode",
+            "episode_order": 1,
+            "up_name": "UP",
+            "up_uid": 42,
+            "up_avatar": "https://example.com/a.jpg",
+            "episode_dir": "/tmp/videos/Test Collection",
+            "filename": "Test Episode",
+            "video_task": {
+                "selected": true,
+                "url": "https://example.com/v.m4s",
+                "video_quality": "1080P",
+                "codec_type": "AVC",
+                "content_length": 1000,
+                "chunks": [],
+                "completed": true,
+                "skipped": false
+            },
+            "audio_task": {
+                "selected": true,
+                "url": "https://example.com/a.m4s",
+                "audio_quality": "192K",
+                "content_length": 500,
+                "chunks": [],
+                "completed": true,
+                "skipped": false
+            },
+            "video_process_task": {
+                "merge_selected": true,
+                "embed_chapter_selected": false,
+                "embed_skip_selected": false,
+                "completed": true,
+                "skipped": false
+            },
+            "subtitle_task": { "selected": false, "completed": false },
+            "danmaku_task": {
+                "xml_selected": false,
+                "ass_selected": false,
+                "json_selected": false,
+                "completed": false,
+                "skipped": false
+            },
+            "cover_task": { "selected": false, "url": "", "completed": false },
+            "nfo_task": { "selected": false, "completed": false, "skipped": false },
+            "json_task": { "selected": false, "completed": false },
+            "create_ts": 1_700_000_100,
+            "completed_ts": 1_700_000_200,
+            "is_drm": false,
+            "is_preview": false
+        })
+        .to_string();
+
+        let progress: DownloadProgress =
+            serde_json::from_str(&legacy_json).expect("legacy task json should deserialize");
+
+        assert!(progress.is_completed());
+        assert!(!progress.audio_process_task.selected);
+        assert!(progress.audio_process_task.is_completed());
+        assert_eq!(progress.fail_reason, None);
+        assert!(progress.notices.is_empty());
+        assert_eq!(progress.fav_title, None);
+        assert_eq!(
+            progress.resolve_output_file(),
+            (
+                PathBuf::from("/tmp/videos/Test Collection/Test Episode.mp4"),
+                "Test Episode.mp4".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn tasks_new_audio_only_locks_config_disables_video_process_and_uses_audio_only_extra() {
+        let mut config = Config::from_json_str("{}", Path::new("/tmp/app_data"));
+        config.download_mode = DownloadMode::AudioOnly;
+        config.sync_legacy_download_flags();
+        config.auto_merge = true;
+        config.embed_chapter = true;
+        config.embed_skip = true;
+        config.download_xml_danmaku = true;
+        config.download_ass_danmaku = true;
+        config.download_json_danmaku = true;
+        config.download_subtitle = true;
+        config.download_cover = true;
+        config.download_nfo = true;
+        config.download_json = true;
+        config.audio_output_format = AudioOutputFormat::Flac;
+        config.audio_mp3_bitrate = AudioBitrate::K192;
+        config.audio_embed_metadata = true;
+        config.audio_embed_cover = false;
+        config.audio_only_extra = AudioOnlyExtraConfig {
+            download_xml_danmaku: false,
+            download_ass_danmaku: true,
+            download_json_danmaku: false,
+            download_subtitle: true,
+            download_cover: false,
+            download_nfo: false,
+            download_json: true,
+        };
+
+        let tasks = Tasks::new(&config, "https://example.com/cover.jpg");
+
+        assert!(!tasks.video.selected);
+        assert!(tasks.audio.selected);
+        assert!(!tasks.video_process.merge_selected);
+        assert!(!tasks.video_process.embed_chapter_selected);
+        assert!(!tasks.video_process.embed_skip_selected);
+        assert!(tasks.audio_process.selected);
+        assert_eq!(tasks.audio_process.output_format, AudioOutputFormat::Flac);
+        assert_eq!(tasks.audio_process.mp3_bitrate, AudioBitrate::K192);
+        assert!(tasks.audio_process.embed_metadata);
+        assert!(!tasks.audio_process.embed_cover);
+        assert!(!tasks.danmaku.xml_selected);
+        assert!(tasks.danmaku.ass_selected);
+        assert!(!tasks.danmaku.json_selected);
+        assert!(tasks.subtitle.selected);
+        assert!(!tasks.cover.selected);
+        assert!(!tasks.nfo.selected);
+        assert!(tasks.json.selected);
+
+        // Mutating global config later must not affect already-created tasks
+        config.audio_output_format = AudioOutputFormat::Original;
+        assert_eq!(tasks.audio_process.output_format, AudioOutputFormat::Flac);
+    }
+
+    #[test]
+    fn tasks_new_video_only_disables_merge_and_audio_process() {
+        let mut config = Config::from_json_str("{}", Path::new("/tmp/app_data"));
+        config.download_mode = DownloadMode::VideoOnly;
+        config.sync_legacy_download_flags();
+        config.auto_merge = true;
+
+        let tasks = Tasks::new(&config, "https://example.com/cover.jpg");
+
+        assert!(tasks.video.selected);
+        assert!(!tasks.audio.selected);
+        assert!(!tasks.video_process.merge_selected);
+        assert!(!tasks.audio_process.selected);
+    }
+
+    #[test]
+    fn target_audio_ext_covers_all_formats_and_dolby_override() {
+        let mut progress = DownloadProgress::default();
+
+        progress.audio_process_task.output_format = AudioOutputFormat::Original;
+        assert_eq!(progress.target_audio_ext(), "m4a");
+
+        progress.audio_process_task.output_format = AudioOutputFormat::Mp3;
+        assert_eq!(progress.target_audio_ext(), "mp3");
+
+        progress.audio_process_task.output_format = AudioOutputFormat::Flac;
+        assert_eq!(progress.target_audio_ext(), "flac");
+
+        // Dolby Atmos always overrides to m4a regardless of configured format
+        progress.audio_task.audio_quality = AudioQuality::AudioDolby;
+        progress.audio_process_task.output_format = AudioOutputFormat::Mp3;
+        assert_eq!(progress.target_audio_ext(), "m4a");
+        progress.audio_process_task.output_format = AudioOutputFormat::Flac;
+        assert_eq!(progress.target_audio_ext(), "m4a");
+
+        // actual_output_format overrides output_format for non-Dolby
+        progress.audio_task.audio_quality = AudioQuality::Audio192K;
+        progress.audio_process_task.output_format = AudioOutputFormat::Flac;
+        progress.audio_process_task.actual_output_format = Some(AudioOutputFormat::Original);
+        assert_eq!(progress.target_audio_ext(), "m4a");
+    }
+
+    #[test]
+    fn resolve_output_file_prioritizes_persisted_audio_filename_and_fallbacks() {
+        let mut progress = DownloadProgress {
+            episode_dir: PathBuf::from("/tmp/out"),
+            filename: "song".to_string(),
+            ..Default::default()
+        };
+        progress.video_task.selected = false;
+        progress.audio_task.selected = true;
+        progress.audio_process_task.selected = true;
+        progress.audio_process_task.output_format = AudioOutputFormat::Mp3;
+        progress.audio_process_task.output_filename = Some("song.mp3".to_string());
+
+        assert_eq!(
+            progress.resolve_output_file(),
+            (PathBuf::from("/tmp/out/song.mp3"), "song.mp3".to_string())
+        );
+
+        // Legacy audio-only task without output_filename and audio_process_task.selected == false
+        progress.audio_process_task.selected = false;
+        progress.audio_process_task.output_filename = None;
+        assert_eq!(
+            progress.resolve_output_file(),
+            (PathBuf::from("/tmp/out/song.m4a"), "song.m4a".to_string())
+        );
+    }
+
+    #[test]
+    fn apply_restart_params_switching_to_audio_only_clears_video_process_and_feedback() {
+        let mut progress = DownloadProgress {
+            fail_reason: Some(TaskFailReason::NoAudioTrack),
+            notices: vec![TaskNotice::DolbyKeptOriginal],
+            ..Default::default()
+        };
+        progress.video_task.selected = true;
+        progress.audio_task.selected = true;
+        progress.video_process_task.merge_selected = true;
+        progress.video_process_task.embed_chapter_selected = true;
+        progress.video_process_task.embed_skip_selected = true;
+
+        let params = RestartDownloadTaskParams {
+            task_id: "t1".to_string(),
+            video_task_selected: true,
+            audio_task_selected: true,
+            merge_selected: true,
+            embed_chapter_selected: true,
+            embed_skip_selected: true,
+            download_mode: Some(DownloadMode::AudioOnly),
+            audio_output_format: Some(AudioOutputFormat::Mp3),
+            audio_mp3_bitrate: Some(AudioBitrate::K192),
+            audio_embed_metadata: Some(true),
+            audio_embed_cover: Some(false),
+            ..Default::default()
+        };
+
+        progress.apply_restart_params(&params);
+
+        assert!(!progress.video_task.selected);
+        assert!(progress.audio_task.selected);
+        assert!(!progress.video_process_task.merge_selected);
+        assert!(!progress.video_process_task.embed_chapter_selected);
+        assert!(!progress.video_process_task.embed_skip_selected);
+        assert!(progress.audio_process_task.selected);
+        assert_eq!(
+            progress.audio_process_task.output_format,
+            AudioOutputFormat::Mp3
+        );
+        assert_eq!(progress.audio_process_task.mp3_bitrate, AudioBitrate::K192);
+        assert!(progress.audio_process_task.embed_metadata);
+        assert!(!progress.audio_process_task.embed_cover);
+        assert_eq!(progress.fail_reason, None);
+        assert!(progress.notices.is_empty());
+    }
+
+    #[test]
+    fn fav_title_is_propagated_without_overwriting_collection_title() {
+        let config = Config::from_json_str("{}", Path::new("/tmp/app_data"));
+        let info = NormalInfo {
+            aid: 1,
+            bvid: "BV1test".to_string(),
+            cid: 10,
+            title: "Original Video Title".to_string(),
+            duration: 120,
+            pubdate: 1_700_000_000,
+            owner: OwnerInNormal {
+                mid: 99,
+                name: "Creator".to_string(),
+                face: "https://example.com/face.jpg".to_string(),
+            },
+            pages: vec![PageInNormal {
+                cid: 10,
+                page: 1,
+                part: "P1".to_string(),
+                duration: 120,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let progresses = create_normal_progresses_for_single(
+            &info,
+            None,
+            &config,
+            Some("My Favorites Folder".to_string()),
+        )
+        .expect("should build normal progress");
+
+        assert_eq!(progresses.len(), 1);
+        assert_eq!(progresses[0].collection_title, "Original Video Title");
+        assert_eq!(
+            progresses[0].fav_title.as_deref(),
+            Some("My Favorites Folder")
+        );
     }
 }

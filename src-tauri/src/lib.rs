@@ -22,8 +22,8 @@ use commands::{
     get_fav_folders, get_fav_info, get_history_info, get_logs_dir_size, get_normal_info,
     get_plugin_infos, get_qrcode_status, get_skip_segments, get_user_info, get_user_video_info,
     get_watch_later_info, pause_download_tasks, restart_download_task, restart_download_tasks,
-    restore_download_tasks, resume_download_tasks, save_config, search, set_plugin_enabled,
-    set_plugin_priority, show_path_in_file_manager, uninstall_plugin,
+    restore_download_tasks, resume_download_tasks, reveal_task_output, save_config, search,
+    set_plugin_enabled, set_plugin_priority, show_path_in_file_manager, uninstall_plugin,
 };
 use eyre::WrapErr;
 use parking_lot::RwLock;
@@ -43,12 +43,8 @@ fn generate_context() -> tauri::Context<Wry> {
     tauri::generate_context!()
 }
 
-#[allow(clippy::missing_panics_doc)]
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
-    install_custom_eyre_handler().unwrap();
-
-    let builder = tauri_specta::Builder::<Wry>::new()
+fn create_specta_builder() -> tauri_specta::Builder<Wry> {
+    tauri_specta::Builder::<Wry>::new()
         .commands(tauri_specta::collect_commands![
             get_config,
             save_config,
@@ -74,6 +70,7 @@ pub fn run() {
             search,
             get_logs_dir_size,
             show_path_in_file_manager,
+            reveal_task_output,
             get_skip_segments,
             get_available_media_formats,
             open_log_file,
@@ -86,7 +83,15 @@ pub fn run() {
             LogEvent,
             DownloadEvent,
             PluginEvent,
-        ]);
+        ])
+}
+
+#[allow(clippy::missing_panics_doc)]
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    install_custom_eyre_handler().unwrap();
+
+    let builder = create_specta_builder();
 
     #[cfg(debug_assertions)]
     builder
@@ -141,4 +146,23 @@ pub fn run() {
         })
         .run(generate_context())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "Run explicitly to regenerate ../src/bindings.ts"]
+    fn export_typescript_bindings() {
+        create_specta_builder()
+            .export(
+                specta_typescript::Typescript::default()
+                    .bigint(specta_typescript::BigIntExportBehavior::Number)
+                    .formatter(specta_typescript::formatter::prettier)
+                    .header("// @ts-nocheck"),
+                "../src/bindings.ts",
+            )
+            .expect("Failed to export typescript bindings");
+    }
 }

@@ -103,6 +103,48 @@ pub mod v1 {
         Skip,
     }
 
+    #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum DownloadModeV1 {
+        #[default]
+        VideoAndAudio,
+        VideoOnly,
+        AudioOnly,
+    }
+
+    #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum AudioOutputFormatV1 {
+        Original,
+        #[default]
+        Mp3,
+        Flac,
+    }
+
+    #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum AudioBitrateV1 {
+        K128,
+        K192,
+        #[default]
+        K320,
+    }
+
+    #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(default)]
+    #[allow(clippy::struct_excessive_bools)]
+    #[allow(clippy::struct_field_names)]
+    pub struct AudioOnlyExtraConfigV1 {
+        pub download_xml_danmaku: bool,
+        pub download_ass_danmaku: bool,
+        pub download_json_danmaku: bool,
+        pub download_subtitle: bool,
+        pub download_cover: bool,
+        pub download_nfo: bool,
+        pub download_json: bool,
+    }
+
+    fn default_true() -> bool {
+        true
+    }
+
     #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
     #[serde(default)]
     pub struct CanvasConfigV1 {
@@ -134,6 +176,18 @@ pub mod v1 {
         pub audio_quality_priority: Vec<AudioQualityV1>,
         pub download_video: bool,
         pub download_audio: bool,
+        #[serde(default)]
+        pub download_mode: DownloadModeV1,
+        #[serde(default)]
+        pub audio_output_format: AudioOutputFormatV1,
+        #[serde(default)]
+        pub audio_mp3_bitrate: AudioBitrateV1,
+        #[serde(default = "default_true")]
+        pub audio_embed_metadata: bool,
+        #[serde(default = "default_true")]
+        pub audio_embed_cover: bool,
+        #[serde(default)]
+        pub audio_only_extra: AudioOnlyExtraConfigV1,
         pub auto_merge: bool,
         pub embed_chapter: bool,
         pub embed_skip: bool,

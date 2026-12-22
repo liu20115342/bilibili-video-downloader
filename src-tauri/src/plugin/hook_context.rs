@@ -25,9 +25,7 @@ impl<'a> BeforeVideoProcessContext<'a> {
     fn apply_payload(&mut self, payload: BeforeVideoProcessPayloadV1) -> eyre::Result<()> {
         validate_task_id_unchanged(self.progress, &payload.progress)?;
 
-        let next_progress = api_to_host_progress(payload.progress)?;
-
-        *self.progress = next_progress;
+        *self.progress = merge_api_progress_into_host(self.progress, payload.progress)?;
 
         Ok(())
     }
@@ -51,9 +49,7 @@ impl<'a> OnCompletedContext<'a> {
     fn apply_payload(&mut self, payload: OnCompletedPayloadV1) -> eyre::Result<()> {
         validate_task_id_unchanged(self.progress, &payload.progress)?;
 
-        let next_progress = api_to_host_progress(payload.progress)?;
-
-        *self.progress = next_progress;
+        *self.progress = merge_api_progress_into_host(self.progress, payload.progress)?;
 
         Ok(())
     }
@@ -77,9 +73,7 @@ impl<'a> AfterPrepareContext<'a> {
     fn apply_payload(&mut self, payload: AfterPreparePayloadV1) -> eyre::Result<()> {
         validate_task_id_unchanged(self.progress, &payload.progress)?;
 
-        let next_progress = api_to_host_progress(payload.progress)?;
-
-        *self.progress = next_progress;
+        *self.progress = merge_api_progress_into_host(self.progress, payload.progress)?;
 
         Ok(())
     }
@@ -167,12 +161,49 @@ fn host_to_api_progress(progress: &DownloadProgress) -> eyre::Result<DownloadPro
     )
 }
 
-fn api_to_host_progress(progress: DownloadProgressV1) -> eyre::Result<DownloadProgress> {
-    convert_via_json(
-        progress,
-        "序列化插件 DownloadProgressV1 失败",
-        "反序列化为宿主 DownloadProgress 失败",
-    )
+fn merge_api_progress_into_host(
+    current_progress: &DownloadProgress,
+    plugin_progress: DownloadProgressV1,
+) -> eyre::Result<DownloadProgress> {
+    let patch_value =
+        serde_json::to_value(plugin_progress).wrap_err("序列化插件 DownloadProgressV1 失败")?;
+    merge_progress_json(current_progress, patch_value)
+}
+
+fn merge_progress_json(
+    current_progress: &DownloadProgress,
+    patch_value: serde_json::Value,
+) -> eyre::Result<DownloadProgress> {
+    if let Some(patch_task_id) = patch_value
+        .get("task_id")
+        .and_then(serde_json::Value::as_str)
+        && patch_task_id != current_progress.task_id
+    {
+        return Err(eyre!("task_id 不可修改"));
+    }
+
+    let mut host_value =
+        serde_json::to_value(current_progress).wrap_err("序列化宿主 DownloadProgress 失败")?;
+    merge_json_values(&mut host_value, patch_value);
+    serde_json::from_value(host_value).wrap_err("反序列化合并后的宿主 DownloadProgress 失败")
+}
+
+fn merge_json_values(target: &mut serde_json::Value, patch: serde_json::Value) {
+    match (target, patch) {
+        (serde_json::Value::Object(target_map), serde_json::Value::Object(patch_map)) => {
+            for (key, patch_val) in patch_map {
+                match target_map.get_mut(&key) {
+                    Some(existing) => merge_json_values(existing, patch_val),
+                    None => {
+                        target_map.insert(key, patch_val);
+                    }
+                }
+            }
+        }
+        (target_slot, patch_val) => {
+            *target_slot = patch_val;
+        }
+    }
 }
 
 fn convert_via_json<TSrc, TDst>(
@@ -186,4 +217,120 @@ where
 {
     let value = serde_json::to_value(source).wrap_err_with(|| serialize_err.to_string())?;
     serde_json::from_value(value).wrap_err_with(|| deserialize_err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        config::{AudioBitrate, AudioOutputFormat},
+        downloader::tasks::audio_process_task::AudioProcessTask,
+        types::{
+            audio_quality::AudioQuality, task_fail_reason::TaskFailReason, task_notice::TaskNotice,
+        },
+    };
+
+    use super::*;
+
+    fn sample_audio_host_progress() -> DownloadProgress {
+        let mut progress = DownloadProgress {
+            task_id: "task-audio-001".to_string(),
+            episode_title: "Original Title".to_string(),
+            collection_title: "Collection".to_string(),
+            audio_process_task: AudioProcessTask {
+                selected: true,
+                output_format: AudioOutputFormat::Mp3,
+                mp3_bitrate: AudioBitrate::K320,
+                embed_metadata: true,
+                embed_cover: true,
+                actual_output_format: Some(AudioOutputFormat::Mp3),
+                output_filename: Some("Original Title.mp3".to_string()),
+                skipped: false,
+                completed: true,
+            },
+            fail_reason: Some(TaskFailReason::TranscodeFailed {
+                detail: "ffmpeg error".to_string(),
+                retained_filename: Some("Original Title.m4a".to_string()),
+            }),
+            notices: vec![
+                TaskNotice::DolbyKeptOriginal,
+                TaskNotice::QualityFallback {
+                    requested: AudioQuality::AudioHiRes,
+                    actual: AudioQuality::Audio192K,
+                },
+            ],
+            fav_title: Some("My Favorites".to_string()),
+            ..Default::default()
+        };
+        progress.audio_task.selected = true;
+        progress.audio_task.audio_quality = AudioQuality::Audio192K;
+        progress
+    }
+
+    #[test]
+    fn apply_output_v1_preserves_host_audio_fields_while_applying_v1_mutations() {
+        let mut progress = sample_audio_host_progress();
+        let expected_audio_process = progress.audio_process_task.clone();
+        let expected_fail_reason = progress.fail_reason.clone();
+        let expected_notices = progress.notices.clone();
+        let expected_fav_title = progress.fav_title.clone();
+
+        let mut context = HookContext::AfterPrepare(AfterPrepareContext::new(&mut progress));
+        let input = context
+            .to_input("0.2.1")
+            .expect("should convert host progress to V1 input");
+
+        let HookPayloadV1::AfterPrepare(mut payload) = input.payload else {
+            panic!("expected AfterPrepare payload");
+        };
+        payload.progress.episode_title = "Plugin Renamed Title".to_string();
+        payload.progress.filename = "plugin_filename".to_string();
+
+        context
+            .apply_output(HookOutputV1 {
+                payload: HookPayloadV1::AfterPrepare(payload),
+            })
+            .expect("apply_output should succeed");
+
+        assert_eq!(progress.episode_title, "Plugin Renamed Title");
+        assert_eq!(progress.filename, "plugin_filename");
+        assert_eq!(progress.audio_process_task, expected_audio_process);
+        assert_eq!(progress.fail_reason, expected_fail_reason);
+        assert_eq!(progress.notices, expected_notices);
+        assert_eq!(progress.fav_title, expected_fav_title);
+    }
+
+    #[test]
+    fn merge_progress_json_preserves_unknown_host_fields_from_v1_payload() {
+        let progress = sample_audio_host_progress();
+        let v1_patch = serde_json::json!({
+            "task_id": "task-audio-001",
+            "episode_title": "Patched By Legacy Dylib",
+            "audio_task": {
+                "skipped": true
+            }
+        });
+
+        let merged = merge_progress_json(&progress, v1_patch).expect("merge should succeed");
+
+        assert_eq!(merged.episode_title, "Patched By Legacy Dylib");
+        assert!(merged.audio_task.skipped);
+        assert!(merged.audio_task.selected);
+        assert_eq!(merged.audio_task.audio_quality, AudioQuality::Audio192K);
+        assert_eq!(merged.audio_process_task, progress.audio_process_task);
+        assert_eq!(merged.fail_reason, progress.fail_reason);
+        assert_eq!(merged.notices, progress.notices);
+        assert_eq!(merged.fav_title, progress.fav_title);
+    }
+
+    #[test]
+    fn merge_progress_json_rejects_task_id_modification() {
+        let progress = sample_audio_host_progress();
+        let bad_patch = serde_json::json!({
+            "task_id": "tampered-id",
+            "episode_title": "Should Fail"
+        });
+
+        let err = merge_progress_json(&progress, bad_patch).unwrap_err();
+        assert!(err.to_string().contains("task_id 不可修改"));
+    }
 }

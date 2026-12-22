@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
-use crate::types::{
-    audio_quality::AudioQuality, codec_type::CodecType, video_quality::VideoQuality,
+use crate::{
+    config::{AudioBitrate, AudioOutputFormat, DownloadMode},
+    types::{audio_quality::AudioQuality, codec_type::CodecType, video_quality::VideoQuality},
 };
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
@@ -27,4 +28,20 @@ pub struct RestartDownloadTaskParams {
     pub video_quality: VideoQuality,
     pub codec_type: CodecType,
     pub audio_quality: AudioQuality,
+
+    #[serde(default)]
+    #[specta(optional)]
+    pub download_mode: Option<DownloadMode>,
+    #[serde(default)]
+    #[specta(optional)]
+    pub audio_output_format: Option<AudioOutputFormat>,
+    #[serde(default)]
+    #[specta(optional)]
+    pub audio_mp3_bitrate: Option<AudioBitrate>,
+    #[serde(default)]
+    #[specta(optional)]
+    pub audio_embed_metadata: Option<bool>,
+    #[serde(default)]
+    #[specta(optional)]
+    pub audio_embed_cover: Option<bool>,
 }

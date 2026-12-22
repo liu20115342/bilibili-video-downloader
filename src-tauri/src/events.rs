@@ -46,6 +46,11 @@ pub enum DownloadEvent {
     ProgressUpdate {
         progress: DownloadProgress,
     },
+
+    AudioProcessProgress {
+        task_id: String,
+        percentage: f64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type, Event)]

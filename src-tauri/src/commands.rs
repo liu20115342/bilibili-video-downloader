@@ -3,7 +3,7 @@ use std::{
     io::{BufRead, BufReader},
 };
 
-use eyre::WrapErr;
+use eyre::{WrapErr, eyre};
 use parking_lot::RwLock;
 use tauri::AppHandle;
 use tauri_plugin_opener::OpenerExt;
@@ -36,6 +36,7 @@ use crate::{
         qrcode_data::QrcodeData,
         qrcode_status::QrcodeStatus,
         restart_download_task_params::RestartDownloadTaskParams,
+        reveal_task_output_result::RevealTaskOutputResult,
         search_params::SearchParams,
         search_result::{
             BangumiSearchResult, CheeseSearchResult, FavSearchResult, NormalSearchResult,
@@ -61,7 +62,7 @@ pub fn get_config(config: tauri::State<RwLock<Config>>) -> Config {
 #[specta::specta]
 #[allow(clippy::needless_pass_by_value)]
 #[instrument(level = "error", skip_all)]
-pub fn save_config(app: AppHandle, config: Config) -> CommandResult<()> {
+pub fn save_config(app: AppHandle, mut config: Config) -> CommandResult<()> {
     let bili_client = app.get_bili_client();
     let config_state = app.get_config();
 
@@ -79,6 +80,7 @@ pub fn save_config(app: AppHandle, config: Config) -> CommandResult<()> {
     {
         // 包裹在大括号中，以便自动释放写锁
         let mut config_state = config_state.write();
+        config.reconcile_download_mode(&config_state);
         *config_state = config;
         config_state
             .save(&app)
@@ -420,6 +422,52 @@ pub fn show_path_in_file_manager(app: AppHandle, path: &str) -> CommandResult<()
         .wrap_err(format!("在文件管理器中打开`{path}`失败"))
         .map_err(|err| CommandError::from("在文件管理器中打开失败", err))?;
     Ok(())
+}
+
+#[allow(clippy::needless_pass_by_value)]
+#[tauri::command(async)]
+#[specta::specta]
+#[instrument(level = "error", skip_all, fields(task_id = task_id))]
+pub fn reveal_task_output(
+    app: AppHandle,
+    task_id: String,
+) -> CommandResult<RevealTaskOutputResult> {
+    let download_manager = app.get_download_manager();
+    let (episode_dir, output_path, expected_filename) = {
+        let tasks = download_manager.download_tasks.read();
+        let task = tasks.get(&task_id).ok_or_else(|| {
+            CommandError::from(
+                "打开输出文件失败",
+                eyre!("未找到ID对应的下载任务: {task_id}"),
+            )
+        })?;
+        let progress = task.progress.read();
+        let (output_path, expected_filename) = progress.resolve_output_file();
+        (progress.episode_dir.clone(), output_path, expected_filename)
+    };
+
+    if output_path.is_file() {
+        app.opener()
+            .reveal_item_in_dir(&output_path)
+            .wrap_err(format!("在文件管理器中打开`{}`失败", output_path.display()))
+            .map_err(|err| CommandError::from("在文件管理器中打开输出文件失败", err))?;
+        return Ok(RevealTaskOutputResult::Revealed {
+            filename: expected_filename,
+        });
+    }
+
+    if episode_dir.is_dir() {
+        app.opener()
+            .open_path(episode_dir.to_string_lossy().into_owned(), None::<String>)
+            .wrap_err(format!(
+                "在文件管理器中打开目录`{}`失败",
+                episode_dir.display()
+            ))
+            .map_err(|err| CommandError::from("在文件管理器中打开输出目录失败", err))?;
+        return Ok(RevealTaskOutputResult::MissingOpenedDir { expected_filename });
+    }
+
+    Ok(RevealTaskOutputResult::DirMissing { expected_filename })
 }
 
 #[tauri::command(async)]

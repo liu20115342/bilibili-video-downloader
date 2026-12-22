@@ -15,6 +15,9 @@ pub enum CreateDownloadTaskParams {
 pub struct CreateNormalDownloadTaskParams {
     pub info: NormalInfo,
     pub aid_cid_pairs: Vec<(i64, Option<i64>)>,
+    #[serde(default)]
+    #[specta(optional)]
+    pub fav_title: Option<String>,
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
