@@ -1,13 +1,109 @@
 <script setup lang="tsx">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { useStore } from '../../../store.ts'
 import { NA, NConfigProvider, NInput, NPopover, NTooltip } from 'naive-ui'
+import { getAudioOutputExtension, inferDownloadMode } from '../../../downloadMode.ts'
 
 const store = useStore()
 
 const dirFmt = ref<string>(store.config?.dir_fmt ?? '')
 const dirFmtForPart = ref<string>(store.config?.dir_fmt_for_part ?? '')
 const timeFmt = ref<string>(store.config?.time_fmt ?? '')
+
+function cleanupEmptyPlaceholders(value: string): string {
+  return value
+    .replace(/\s{2,}/g, ' ')
+    .replace(/\s*[-_/|]\s*[-_/|]\s*/g, ' ')
+    .replace(/^[\s\-_/|]+|[\s\-_/|]+$/g, '')
+    .trim()
+}
+
+function formatPreviewPath(fmt: string, vars: Record<string, string>): string[] {
+  return fmt
+    .split('/')
+    .map((part) => {
+      let formatted = part
+      for (const [key, value] of Object.entries(vars)) {
+        formatted = formatted.split(`{${key}}`).join(value)
+        formatted = formatted.replace(new RegExp(`\\{${key}:[^}]+\\}`, 'g'), value)
+      }
+      return cleanupEmptyPlaceholders(formatted)
+    })
+    .filter((part) => part !== '')
+}
+
+const audioOnlyPreview = computed(() => {
+  const format = store.config?.audio_output_format ?? 'Mp3'
+  const ext = getAudioOutputExtension(format)
+  const vars = {
+    collection_title: 'galgame纯音乐',
+    episode_title: '【galgame纯音乐】 夜の向日葵',
+    video_quality: '',
+    codec_type: '',
+    audio_quality: '192K',
+    episode_order: '1',
+    part_order: '1',
+    part_title: '',
+    aid: '2',
+    bvid: 'BV1eg411A7qd',
+    cid: '62131',
+    ep_id: '',
+    duration: '245',
+    up_name: '示例UP',
+    up_uid: '1',
+    task_id: 'audio-preview',
+    episode_type: 'Normal',
+  }
+  const parts = formatPreviewPath(dirFmt.value || '{collection_title}/{episode_title}', vars)
+  if (parts.length === 0) {
+    return `【galgame纯音乐】 夜の向日葵.${ext}`
+  }
+  const filename = `${parts[parts.length - 1]}.${ext}`
+  return [...parts.slice(0, -1), filename].join('/')
+})
+
+const audioOnlyPartPreview = computed(() => {
+  const format = store.config?.audio_output_format ?? 'Mp3'
+  const ext = getAudioOutputExtension(format)
+  const vars = {
+    collection_title: '动画、游戏专辑',
+    episode_title: '【高音质】樱之诗OST',
+    video_quality: '',
+    codec_type: '',
+    audio_quality: '192K',
+    episode_order: '1',
+    part_order: '30',
+    part_title: '30.夢の歩みを見上げて',
+    aid: '1',
+    bvid: 'BV1NMaXecEsv',
+    cid: '1',
+    ep_id: '',
+    duration: '245',
+    up_name: '示例UP',
+    up_uid: '1',
+    task_id: 'audio-preview-part',
+    episode_type: 'Normal',
+  }
+  const parts = formatPreviewPath(
+    dirFmtForPart.value || '{collection_title}/{episode_title}/{episode_title}-P{part_order} {part_title}',
+    vars,
+  )
+  if (parts.length === 0) {
+    return `【高音质】樱之诗OST-P30 30.夢の歩みを見上げて.${ext}`
+  }
+  const filename = `${parts[parts.length - 1]}.${ext}`
+  return [...parts.slice(0, -1), filename].join('/')
+})
+
+const showAudioPreview = computed(() => {
+  if (store.config === undefined) {
+    return true
+  }
+  return (
+    inferDownloadMode(store.config.download_mode, store.config.download_video, store.config.download_audio) !==
+    'VideoOnly'
+  )
+})
 
 function AvailableFmtFields() {
   return (
@@ -188,6 +284,13 @@ function AvailableFmtFields() {
             @keydown.enter="store.config.dir_fmt_for_part = dirFmtForPart" />
         </template>
       </n-tooltip>
+
+      <div v-if="showAudioPreview" class="mt-2">
+        <div class="font-bold">仅音频示例</div>
+        <div class="text-gray text-12px">仅音频任务会把 Unknown 的画质/编码留空，并清理多余连接符</div>
+        <div class="bg-gray-200 rounded-md px-1 w-fit text-black mt-1">{{ audioOnlyPreview }}</div>
+        <div class="bg-gray-200 rounded-md px-1 w-fit text-black mt-1">{{ audioOnlyPartPreview }}</div>
+      </div>
 
       <div class="mt-2 font-bold">时间格式</div>
       <n-tooltip placement="top" trigger="hover">

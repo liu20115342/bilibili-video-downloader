@@ -99,6 +99,17 @@ export function isAudioOnlyTask(progress: {
   return progress.video_task?.selected === false && progress.audio_task?.selected === true
 }
 
+type TaskOutputProgress = {
+  filename: string
+  video_task?: { selected?: boolean }
+  audio_task?: { selected?: boolean; audio_quality?: AudioQuality }
+  audio_process_task?: {
+    actual_output_format?: AudioOutputFormat | null
+    output_format?: AudioOutputFormat | null
+    output_filename?: string | null
+  }
+}
+
 export function inferTaskDownloadMode(progress: {
   video_task?: { selected?: boolean }
   audio_task?: { selected?: boolean }
@@ -210,7 +221,7 @@ export function retainedAudioFilename(retainedFilename: string | null | undefine
   return `${retainedFilename}.m4a`
 }
 
-export function resolveTaskOutputFilename(progress: DownloadProgress): string {
+export function resolveTaskOutputFilename(progress: TaskOutputProgress): string {
   const outputFilename = progress.audio_process_task?.output_filename
   if (outputFilename !== null && outputFilename !== undefined && outputFilename !== '') {
     return outputFilename

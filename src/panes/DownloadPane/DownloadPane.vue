@@ -7,12 +7,108 @@ import CompletedProgresses from './components/CompletedProgresses.vue'
 import DownloadDirInput from './components/DownloadDirInput.vue'
 import { PhCheckCircle, PhCloudArrowDown } from '@phosphor-icons/vue'
 import { NBadge, NPagination, NTabPane, NTabs } from 'naive-ui'
+import { isAudioOnlyTask, normalizeDownloadProgress } from '../../downloadMode.ts'
 
 export type ProgressData = DownloadProgress & {
   state: DownloadTaskState
   percentage: number
   stateIndicator: string
   taskIndicator: string
+  audioProcessPercentage: number | null
+  progressIndeterminate: boolean
+}
+
+function applyProgressIndicators(progressData: ProgressData) {
+  const videoTask = progressData.video_task
+  const audioTask = progressData.audio_task
+  const videoProcessTask = progressData.video_process_task
+  const audioProcessTask = progressData.audio_process_task
+  const danmakuTask = progressData.danmaku_task
+  const subtitleTask = progressData.subtitle_task
+  const coverTask = progressData.cover_task
+  const nfoTask = progressData.nfo_task
+  const jsonTask = progressData.json_task
+  const audioOnly = isAudioOnlyTask(progressData)
+
+  const danmakuSelected = danmakuTask.xml_selected || danmakuTask.ass_selected || danmakuTask.json_selected
+  progressData.progressIndeterminate = false
+
+  if (videoTask.selected && !videoTask.completed && videoTask.content_length > 0) {
+    const chunkCount = progressData.video_task.chunks.length
+    const completedChunks = progressData.video_task.chunks.filter((chunk) => chunk.completed).length
+    progressData.percentage = chunkCount === 0 ? 0 : (completedChunks / chunkCount) * 100
+    progressData.taskIndicator = `视频分片 ${completedChunks}/${chunkCount}`
+    return
+  }
+
+  if (audioTask.selected && !audioTask.completed && audioTask.content_length > 0) {
+    const chunkCount = progressData.audio_task.chunks.length
+    const completedChunks = progressData.audio_task.chunks.filter((chunk) => chunk.completed).length
+    progressData.percentage = chunkCount === 0 ? 0 : (completedChunks / chunkCount) * 100
+    progressData.taskIndicator = `音频分片 ${completedChunks}/${chunkCount}`
+    return
+  }
+
+  if (audioOnly) {
+    const outputFormat = audioProcessTask?.actual_output_format ?? audioProcessTask?.output_format ?? 'Mp3'
+    const needsTranscode = outputFormat === 'Mp3' || outputFormat === 'Flac'
+    const needsTagOrCover = Boolean(audioProcessTask?.embed_metadata || audioProcessTask?.embed_cover)
+    const audioProcessDone =
+      audioProcessTask === undefined ||
+      !audioProcessTask.selected ||
+      audioProcessTask.completed ||
+      audioProcessTask.skipped
+
+    if (!audioProcessDone && needsTranscode) {
+      if (progressData.audioProcessPercentage !== null) {
+        progressData.percentage = progressData.audioProcessPercentage
+        progressData.taskIndicator = outputFormat === 'Flac' ? '转码 FLAC' : '转码 MP3'
+      } else {
+        progressData.percentage = 100
+        progressData.progressIndeterminate = true
+        progressData.taskIndicator = '转码中…'
+      }
+      return
+    }
+
+    if (!audioProcessDone && needsTagOrCover) {
+      progressData.percentage = 100
+      progressData.taskIndicator = '写入标签/封面'
+      return
+    }
+  } else if (!videoProcessTask.completed) {
+    const embedSelected = videoProcessTask.embed_chapter_selected || videoProcessTask.embed_skip_selected
+    if (videoProcessTask.merge_selected && embedSelected) {
+      progressData.percentage = 100
+      progressData.taskIndicator = '自动合并+嵌入章节元数据'
+      return
+    } else if (videoProcessTask.merge_selected) {
+      progressData.percentage = 100
+      progressData.taskIndicator = '自动合并'
+      return
+    } else if (embedSelected) {
+      progressData.percentage = 100
+      progressData.taskIndicator = '嵌入章节元数据'
+      return
+    }
+  }
+
+  if (danmakuSelected && !danmakuTask.completed) {
+    progressData.percentage = 100
+    progressData.taskIndicator = '弹幕'
+  } else if (subtitleTask.selected && !subtitleTask.completed) {
+    progressData.percentage = 100
+    progressData.taskIndicator = '字幕'
+  } else if (coverTask.selected && !coverTask.completed) {
+    progressData.percentage = 100
+    progressData.taskIndicator = '封面'
+  } else if (nfoTask.selected && !nfoTask.completed) {
+    progressData.percentage = 100
+    progressData.taskIndicator = 'nfo刮削'
+  } else if (jsonTask.selected && !jsonTask.completed) {
+    progressData.percentage = 100
+    progressData.taskIndicator = 'json刮削'
+  }
 }
 
 const store = useStore()
@@ -30,11 +126,13 @@ onMounted(async () => {
       const { progress, state } = data
       const taskId = progress.task_id
       const progressData: ProgressData = {
-        ...progress,
+        ...normalizeDownloadProgress(progress),
         state,
         percentage: 0,
         stateIndicator: '',
         taskIndicator: '',
+        audioProcessPercentage: null,
+        progressIndeterminate: false,
       }
       store.updateProgresses((progresses) => {
         progresses.set(taskId, progressData)
@@ -82,11 +180,11 @@ onMounted(async () => {
       store.updateProgresses((progresses) => {
         const progressData = progresses.get(task_id)
         if (progressData !== undefined) {
-          progressData.taskIndicator = '正在准备下载'
+          progressData.taskIndicator = isAudioOnlyTask(progressData) ? '准备中' : '正在准备下载'
         }
       })
     } else if (event === 'ProgressUpdate') {
-      const progress = data.progress
+      const progress = normalizeDownloadProgress(data.progress)
       store.updateProgresses((progresses) => {
         const progressData = progresses.get(progress.task_id)
         if (progressData === undefined) {
@@ -94,56 +192,17 @@ onMounted(async () => {
         }
 
         Object.assign(progressData, progress)
-
-        const videoTask = progressData.video_task
-        const audioTask = progressData.audio_task
-        const videoProcessTask = progressData.video_process_task
-        const danmakuTask = progressData.danmaku_task
-        const subtitleTask = progressData.subtitle_task
-        const coverTask = progressData.cover_task
-        const nfoTask = progressData.nfo_task
-        const jsonTask = progressData.json_task
-
-        const danmakuSelected = danmakuTask.xml_selected || danmakuTask.ass_selected || danmakuTask.json_selected
-
-        if (videoTask.selected && !videoTask.completed && videoTask.content_length > 0) {
-          const chunkCount = progressData.video_task.chunks.length
-          const completedChunks = progressData.video_task.chunks.filter((chunk) => chunk.completed).length
-          progressData.percentage = (completedChunks / chunkCount) * 100
-          progressData.taskIndicator = `视频分片 ${completedChunks}/${chunkCount}`
-        } else if (audioTask.selected && !audioTask.completed && audioTask.content_length > 0) {
-          const chunkCount = progressData.audio_task.chunks.length
-          const completedChunks = progressData.audio_task.chunks.filter((chunk) => chunk.completed).length
-          progressData.percentage = (completedChunks / chunkCount) * 100
-          progressData.taskIndicator = `音频分片 ${completedChunks}/${chunkCount}`
-        } else if (!videoProcessTask.completed) {
-          const embedSelected = videoProcessTask.embed_chapter_selected || videoProcessTask.embed_skip_selected
-          if (videoProcessTask.merge_selected && embedSelected) {
-            progressData.percentage = 100
-            progressData.taskIndicator = '自动合并+嵌入章节元数据'
-          } else if (videoProcessTask.merge_selected) {
-            progressData.percentage = 100
-            progressData.taskIndicator = '自动合并'
-          } else if (embedSelected) {
-            progressData.percentage = 100
-            progressData.taskIndicator = '嵌入章节元数据'
-          }
-        } else if (danmakuSelected && !danmakuTask.completed) {
-          progressData.percentage = 100
-          progressData.taskIndicator = '弹幕'
-        } else if (subtitleTask.selected && !subtitleTask.completed) {
-          progressData.percentage = 100
-          progressData.taskIndicator = '字幕'
-        } else if (coverTask.selected && !coverTask.completed) {
-          progressData.percentage = 100
-          progressData.taskIndicator = '封面'
-        } else if (nfoTask.selected && !nfoTask.completed) {
-          progressData.percentage = 100
-          progressData.taskIndicator = 'nfo刮削'
-        } else if (jsonTask.selected && !jsonTask.completed) {
-          progressData.percentage = 100
-          progressData.taskIndicator = 'json刮削'
+        applyProgressIndicators(progressData)
+      })
+    } else if (event === 'AudioProcessProgress') {
+      const { task_id, percentage } = data
+      store.updateProgresses((progresses) => {
+        const progressData = progresses.get(task_id)
+        if (progressData === undefined) {
+          return
         }
+        progressData.audioProcessPercentage = percentage
+        applyProgressIndicators(progressData)
       })
     }
   })

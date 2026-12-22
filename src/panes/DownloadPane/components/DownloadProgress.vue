@@ -1,7 +1,5 @@
 <script setup lang="tsx">
-import { path } from '@tauri-apps/api'
-import { commands } from '../../../bindings.ts'
-import { useStore } from '../../../store.ts'
+import { commands, TaskFailReason, TaskNotice } from '../../../bindings.ts'
 import {
   PhWarningCircle,
   PhCloudArrowDown,
@@ -10,10 +8,11 @@ import {
   PhGoogleChromeLogo,
   PhFolderOpen,
   PhFileVideo,
+  PhFileAudio,
   PhMagnifyingGlass,
   PhWrench,
 } from '@phosphor-icons/vue'
-import { NIcon, NProgress, NTime, ProgressProps, useDialog } from 'naive-ui'
+import { NIcon, NProgress, NTime, NTooltip, ProgressProps, useDialog, useMessage } from 'naive-ui'
 import UpInfoBadge from '../../../components/UpInfoBadge.vue'
 import { computed, DeepReadonly, inject } from 'vue'
 import ColorfulTag from '../../../components/ColorfulTag.vue'
@@ -22,10 +21,16 @@ import { ProgressData } from '../DownloadPane.vue'
 import { ensureHttps, getAudioQualityName, getCodecTypeName, getVideoQualityName } from '../../../utils.tsx'
 import IconButton from '../../../components/IconButton.vue'
 import ModifyProgressDialogContent from './ModifyProgressDialogContent.vue'
+import {
+  getAudioOutputShortLabel,
+  getAudioQualityTagName,
+  isAudioOnlyTask,
+  resolveTaskOutputFilename,
+  retainedAudioFilename,
+} from '../../../downloadMode.ts'
 
 const dialog = useDialog()
-
-const store = useStore()
+const message = useMessage()
 
 const searchPaneRef = inject(searchPaneRefKey)
 
@@ -34,6 +39,11 @@ const props = defineProps<{
 }>()
 
 const selectedIds = defineModel<Set<string>>('selectedIds', { required: true })
+
+const audioOnly = computed(() => isAudioOnlyTask(props.p))
+const audioProcessTask = computed(() => props.p.audio_process_task)
+const notices = computed(() => props.p.notices ?? [])
+const failReason = computed(() => props.p.fail_reason ?? null)
 
 function handleProgressContextMenu() {
   const taskId = props.p.task_id
@@ -87,25 +97,106 @@ const colorClass = computed<string>(() => {
   return ''
 })
 
-async function showMp4InFileManager(episodeDir: string, filename: string) {
-  if (store.config === undefined) {
+const audioTagText = computed(() => {
+  const qualityName = getAudioQualityName(props.p.audio_task.audio_quality)
+  if (!audioOnly.value) {
+    return `音频(${qualityName})`
+  }
+
+  const keptOriginal =
+    notices.value.some((notice) => notice.type === 'DolbyKeptOriginal') ||
+    (props.p.audio_task.audio_quality === 'Dolby' &&
+      (audioProcessTask.value?.actual_output_format ?? audioProcessTask.value?.output_format) === 'Original')
+
+  if (keptOriginal) {
+    return '音频(杜比全景声 · 保持原始)'
+  }
+
+  const outputFormat = audioProcessTask.value?.actual_output_format ?? audioProcessTask.value?.output_format
+  const sourceName = getAudioQualityTagName(props.p.audio_task.audio_quality)
+  if (outputFormat === 'Mp3' || outputFormat === 'Flac') {
+    return `音频(${sourceName} → ${getAudioOutputShortLabel(outputFormat, audioProcessTask.value?.mp3_bitrate)})`
+  }
+
+  return `音频(${sourceName})`
+})
+
+const failProgressText = computed(() => {
+  const reason = failReason.value
+  if (reason === null) {
+    return props.p.stateIndicator
+  }
+  if (reason.type === 'NoAudioTrack') {
+    return '下载失败 · 无独立音轨'
+  }
+  if (reason.type === 'DrmProtected') {
+    return '下载失败 · 受版权保护'
+  }
+  if (reason.type === 'TranscodeFailed') {
+    const format = audioProcessTask.value?.output_format === 'Flac' ? 'FLAC' : 'MP3'
+    return `下载失败 · 转码 ${format} 失败`
+  }
+  return '下载失败'
+})
+
+const failDetailText = computed(() => {
+  const reason = failReason.value
+  if (reason === null) {
+    return ''
+  }
+  return getFailDetailText(reason)
+})
+
+function getFailDetailText(reason: TaskFailReason): string {
+  if (reason.type === 'NoAudioTrack') {
+    return '该视频只提供音视频混合流，暂时无法单独下载音频。可以点「修改下载内容」改为下载视频。'
+  }
+  if (reason.type === 'DrmProtected') {
+    return '该课程受版权保护（DRM），下载的音频无法播放。'
+  }
+  if (reason.type === 'TranscodeFailed') {
+    return `已保留原始音频 ${retainedAudioFilename(reason.retained_filename)}。原因：${reason.detail}`
+  }
+  if (reason.detail.trim() === '') {
+    return '未知错误，可以双击任务卡片或右键「继续」重试，多次失败请查看日志。'
+  }
+  return `${reason.detail}。可以双击任务卡片或右键「继续」重试，多次失败请查看日志。`
+}
+
+function getNoticeLabel(notice: TaskNotice): string {
+  if (notice.type === 'QualityFallback') {
+    return `已改用 ${getAudioQualityTagName(notice.actual)}`
+  }
+  return 'ⓘ'
+}
+
+function getNoticeTooltip(notice: TaskNotice): string {
+  if (notice.type === 'DolbyKeptOriginal') {
+    return '杜比全景声转码会丢失环绕声，已保留原始格式（.m4a）。'
+  }
+  return `指定的音质不可用，已按优先级改用 ${getAudioQualityTagName(notice.actual)}。`
+}
+
+async function revealTaskOutput() {
+  const result = await commands.revealTaskOutput(props.p.task_id)
+  if (result.status === 'error') {
+    message.error(`无法打开文件位置：${result.error.message}`)
     return
   }
 
-  let mp4filename = `${filename}.mp4`
-  const mp4Path = await path.join(episodeDir, mp4filename)
-
-  const result = await commands.showPathInFileManager(mp4Path)
-  if (result.status === 'error') {
-    console.error(result.error)
+  if (result.data.status === 'Revealed') {
+    return
+  }
+  if (result.data.status === 'MissingOpenedDir') {
+    message.warning(`找不到 ${result.data.expected_filename}，可能已被移动或删除，已为你打开所在目录。`)
+    return
+  }
+  if (result.data.status === 'DirMissing') {
+    message.error(`找不到下载目录 ${props.p.episode_dir}，可能已被移动或删除。`)
   }
 }
 
 async function showEpisodeDirInFileManager(episodeDir: string) {
-  if (store.config === undefined) {
-    return
-  }
-
   const result = await commands.showPathInFileManager(episodeDir)
   if (result.status === 'error') {
     console.error(result.error)
@@ -125,6 +216,13 @@ const href = computed<string>(() => {
     return `https://www.bilibili.com/cheese/play/ep${props.p.ep_id}`
   }
   return 'https://www.bilibili.com/'
+})
+
+const revealTitle = computed(() => {
+  if (audioOnly.value) {
+    return `定位音频文件（${resolveTaskOutputFilename(props.p)}）`
+  }
+  return '定位视频文件'
 })
 
 function handleSearchClick() {
@@ -162,6 +260,7 @@ function handleModifyClick() {
           alt=""
           draggable="false" />
         <div class="absolute top-3 left-3 z-1 flex gap-2">
+          <div v-if="audioOnly" class="bg-teal-5 text-white px-1 rounded" title="仅音频任务">🎵音频</div>
           <div v-if="p.is_drm" class="bg-red-5 text-white px-1 rounded" title="该资源受版权保护(DRM)">🔒DRM</div>
           <div v-if="p.is_preview" class="bg-[#ff6699] text-white px-1 rounded" title="该资源为试看部分">试看</div>
         </div>
@@ -193,29 +292,56 @@ function handleModifyClick() {
 
           <ColorfulTag v-if="p.audio_task.selected" color="blue">
             <span :class="{ 'text-gray': p.audio_task.skipped }">
-              <span>音频({{ getAudioQualityName(p.audio_task.audio_quality) }})</span>
+              <span>{{ audioTagText }}</span>
               <span v-if="p.audio_task.skipped">(跳过)</span>
             </span>
           </ColorfulTag>
 
-          <ColorfulTag v-if="p.video_process_task.merge_selected" color="purple">
-            <span :class="{ 'text-gray': p.video_process_task.skipped }">
-              <span>自动合并</span>
-              <span v-if="p.video_process_task.skipped">(跳过)</span>
-            </span>
-          </ColorfulTag>
-          <ColorfulTag v-if="p.video_process_task.embed_chapter_selected" color="purple">
-            <span :class="{ 'text-gray': p.video_process_task.skipped }">
-              <span>标记章节</span>
-              <span v-if="p.video_process_task.skipped">(跳过)</span>
-            </span>
-          </ColorfulTag>
-          <ColorfulTag v-if="p.video_process_task.embed_skip_selected" color="purple">
-            <span :class="{ 'text-gray': p.video_process_task.skipped }">
-              <span>标记广告</span>
-              <span v-if="p.video_process_task.skipped">(跳过)</span>
-            </span>
-          </ColorfulTag>
+          <n-tooltip
+            v-for="(notice, index) in notices"
+            :key="`${notice.type}-${index}`"
+            placement="top"
+            trigger="hover">
+            {{ getNoticeTooltip(notice) }}
+            <template #trigger>
+              <ColorfulTag color="gray" class="text-12px">{{ getNoticeLabel(notice) }}</ColorfulTag>
+            </template>
+          </n-tooltip>
+
+          <template v-if="audioOnly">
+            <ColorfulTag v-if="audioProcessTask?.embed_metadata" color="purple">
+              <span :class="{ 'text-gray': audioProcessTask?.skipped }">
+                <span>写入标签</span>
+                <span v-if="audioProcessTask?.skipped">(跳过)</span>
+              </span>
+            </ColorfulTag>
+            <ColorfulTag v-if="audioProcessTask?.embed_cover" color="purple">
+              <span :class="{ 'text-gray': audioProcessTask?.skipped }">
+                <span>嵌入封面</span>
+                <span v-if="audioProcessTask?.skipped">(跳过)</span>
+              </span>
+            </ColorfulTag>
+          </template>
+          <template v-else>
+            <ColorfulTag v-if="p.video_process_task.merge_selected" color="purple">
+              <span :class="{ 'text-gray': p.video_process_task.skipped }">
+                <span>自动合并</span>
+                <span v-if="p.video_process_task.skipped">(跳过)</span>
+              </span>
+            </ColorfulTag>
+            <ColorfulTag v-if="p.video_process_task.embed_chapter_selected" color="purple">
+              <span :class="{ 'text-gray': p.video_process_task.skipped }">
+                <span>标记章节</span>
+                <span v-if="p.video_process_task.skipped">(跳过)</span>
+              </span>
+            </ColorfulTag>
+            <ColorfulTag v-if="p.video_process_task.embed_skip_selected" color="purple">
+              <span :class="{ 'text-gray': p.video_process_task.skipped }">
+                <span>标记广告</span>
+                <span v-if="p.video_process_task.skipped">(跳过)</span>
+              </span>
+            </ColorfulTag>
+          </template>
 
           <ColorfulTag v-if="p.danmaku_task.xml_selected" color="green">
             <span :class="{ 'text-gray': p.danmaku_task.skipped }">
@@ -257,32 +383,36 @@ function handleModifyClick() {
         :up-avatar="p.up_avatar"
         :up-uid="p.up_uid" />
 
-      <div v-if="p.state !== 'Completed'" :class="[colorClass, 'flex items-center w-100']">
-        <n-icon :size="22">
-          <PhCloudArrowDown v-if="p.state === 'Downloading'" />
-          <PhClock v-else-if="p.state === 'Pending'" />
-          <PhPause v-else-if="p.state === 'Paused'" />
-          <PhWarningCircle v-else-if="p.state === 'Failed'" />
-        </n-icon>
-        <span class="whitespace-nowrap mr-2">{{ p.stateIndicator }}</span>
-        <n-progress
-          v-if="p.taskIndicator !== ''"
-          :status="progressStatus"
-          :percentage="p.percentage"
-          :processing="p.state === 'Downloading'">
-          {{ p.taskIndicator }}
-        </n-progress>
-      </div>
+      <n-tooltip v-if="p.state !== 'Completed'" placement="top" trigger="hover" :disabled="failDetailText === ''">
+        {{ failDetailText }}
+        <template #trigger>
+          <div :class="[colorClass, 'flex items-center w-100']" :title="failDetailText || undefined">
+            <n-icon :size="22">
+              <PhCloudArrowDown v-if="p.state === 'Downloading'" />
+              <PhClock v-else-if="p.state === 'Pending'" />
+              <PhPause v-else-if="p.state === 'Paused'" />
+              <PhWarningCircle v-else-if="p.state === 'Failed'" />
+            </n-icon>
+            <span class="whitespace-nowrap mr-2">{{ p.state === 'Failed' ? failProgressText : p.stateIndicator }}</span>
+            <n-progress
+              v-if="p.taskIndicator !== '' && p.state !== 'Failed'"
+              :status="progressStatus"
+              :percentage="p.progressIndeterminate ? 100 : p.percentage"
+              :processing="p.state === 'Downloading' || p.progressIndeterminate"
+              :show-indicator="!p.progressIndeterminate">
+              {{ p.taskIndicator }}
+            </n-progress>
+          </div>
+        </template>
+      </n-tooltip>
       <div v-else-if="p.completed_ts !== null" title="完成时间" class="flex items-center">
         <n-time class="font-bold" unix :time="p.completed_ts" />
       </div>
 
       <div class="ml-auto flex gap-2 items-center">
-        <IconButton
-          v-if="p.state === 'Completed' && p.video_task.selected"
-          title="打开mp4目录"
-          @click="showMp4InFileManager(p.episode_dir, p.filename)">
-          <PhFileVideo :size="24" />
+        <IconButton v-if="p.state === 'Completed'" :title="revealTitle" @click="revealTaskOutput">
+          <PhFileAudio v-if="audioOnly" :size="24" />
+          <PhFileVideo v-else :size="24" />
         </IconButton>
         <IconButton
           v-if="p.state === 'Completed'"
