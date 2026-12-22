@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use eyre::WrapErr;
 use serde::{Deserialize, Serialize};
@@ -9,6 +12,8 @@ use crate::{
     downloader::{download_progress::DownloadProgress, download_task::DownloadTask},
     extensions::AppHandleExt,
 };
+
+const COVER_EXTENSIONS: &[&str] = &["jpg", "png", "webp", "avif", "jpeg"];
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default)]
@@ -27,12 +32,19 @@ impl CoverTask {
         !self.selected || self.completed
     }
 
+    pub fn find_existing_cover_path(episode_dir: &Path, filename: &str) -> Option<PathBuf> {
+        COVER_EXTENSIONS
+            .iter()
+            .map(|ext| episode_dir.join(format!("{filename}.{ext}")))
+            .find(|path| path.is_file())
+    }
+
     #[instrument(level = "error", skip_all)]
     pub async fn process(
         &self,
         download_task: &Arc<DownloadTask>,
         progress: &DownloadProgress,
-    ) -> eyre::Result<()> {
+    ) -> eyre::Result<PathBuf> {
         let (episode_dir, filename) = (&progress.episode_dir, &progress.filename);
 
         let bili_client = download_task.app.get_bili_client();
@@ -47,6 +59,6 @@ impl CoverTask {
 
         download_task.update_progress(|p| p.cover_task.completed = true);
 
-        Ok(())
+        Ok(save_path)
     }
 }

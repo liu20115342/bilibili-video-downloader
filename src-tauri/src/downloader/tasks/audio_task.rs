@@ -29,6 +29,15 @@ use crate::{
 
 const CHUNK_SIZE: u64 = 2 * 1024 * 1024; // 2MB
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioPrepareOutcome {
+    Prepared {
+        requested: AudioQuality,
+        actual: AudioQuality,
+    },
+    NoAudioTrack,
+}
+
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default)]
 pub struct AudioTask {
@@ -42,7 +51,11 @@ pub struct AudioTask {
 }
 
 impl AudioTask {
-    pub async fn prepare_normal(&mut self, app: &AppHandle, media_url: &NormalMediaUrl) {
+    pub async fn prepare_normal(
+        &mut self,
+        app: &AppHandle,
+        media_url: &NormalMediaUrl,
+    ) -> AudioPrepareOutcome {
         let mut join_set = JoinSet::new();
 
         if let Some(medias) = &media_url.dash.audio {
@@ -124,26 +137,25 @@ impl AudioTask {
             }
         }
 
-        self.prepare(app, &medias);
+        let priority = app.get_config().read().audio_quality_priority.clone();
+        self.prepare_from_medias(&priority, &medias)
     }
 
-    pub async fn prepare_bangumi(&mut self, app: &AppHandle, media_url: &BangumiMediaUrl) {
+    pub async fn prepare_bangumi(
+        &mut self,
+        app: &AppHandle,
+        media_url: &BangumiMediaUrl,
+    ) -> AudioPrepareOutcome {
         let Some(dash) = &media_url.dash else {
-            // 如果没有音频，则直接返回
-            self.completed = true;
-            return;
+            return AudioPrepareOutcome::NoAudioTrack;
         };
 
         let Some(medias) = &dash.audio else {
-            // 如果没有音频，则直接返回
-            self.completed = true;
-            return;
+            return AudioPrepareOutcome::NoAudioTrack;
         };
 
         if medias.is_empty() {
-            // 如果没有音频，则直接返回
-            self.completed = true;
-            return;
+            return AudioPrepareOutcome::NoAudioTrack;
         }
 
         let mut join_set = JoinSet::new();
@@ -180,26 +192,25 @@ impl AudioTask {
             }
         }
 
-        self.prepare(app, &medias);
+        let priority = app.get_config().read().audio_quality_priority.clone();
+        self.prepare_from_medias(&priority, &medias)
     }
 
-    pub async fn prepare_cheese(&mut self, app: &AppHandle, media_url: &CheeseMediaUrl) {
+    pub async fn prepare_cheese(
+        &mut self,
+        app: &AppHandle,
+        media_url: &CheeseMediaUrl,
+    ) -> AudioPrepareOutcome {
         let Some(dash) = &media_url.dash else {
-            // 如果没有音频，则直接返回
-            self.completed = true;
-            return;
+            return AudioPrepareOutcome::NoAudioTrack;
         };
 
         let Some(medias) = &dash.audio else {
-            // 如果没有音频，则直接返回
-            self.completed = true;
-            return;
+            return AudioPrepareOutcome::NoAudioTrack;
         };
 
         if medias.is_empty() {
-            // 如果没有音频，则直接返回
-            self.completed = true;
-            return;
+            return AudioPrepareOutcome::NoAudioTrack;
         }
 
         let mut join_set = JoinSet::new();
@@ -236,30 +247,36 @@ impl AudioTask {
             }
         }
 
-        self.prepare(app, &medias);
+        let priority = app.get_config().read().audio_quality_priority.clone();
+        self.prepare_from_medias(&priority, &medias)
     }
 
-    fn prepare(&mut self, app: &AppHandle, medias: &[MediaForPrepare]) {
+    pub(crate) fn prepare_from_medias(
+        &mut self,
+        quality_priority: &[AudioQuality],
+        medias: &[MediaForPrepare],
+    ) -> AudioPrepareOutcome {
         if medias.is_empty() {
-            self.completed = true;
-            return;
+            return AudioPrepareOutcome::NoAudioTrack;
         }
 
+        let requested = self.audio_quality;
         // 如果`audio_quality`为`Unknown`，则更倾向于使用优先级选择
-        let prefer_select_by_priority = self.audio_quality == AudioQuality::Unknown;
+        let prefer_select_by_priority = requested == AudioQuality::Unknown;
 
         let selected_media = if prefer_select_by_priority {
-            select_media_by_priority(app, medias)
+            select_media_by_priority(quality_priority, medias)
         } else {
-            select_exact_match_media(self, medias).or_else(|| select_media_by_priority(app, medias))
+            select_exact_match_media(self, medias)
+                .or_else(|| select_media_by_priority(quality_priority, medias))
         };
 
         let Some(media) = selected_media else {
-            self.completed = true;
-            return;
+            return AudioPrepareOutcome::NoAudioTrack;
         };
 
-        self.audio_quality = media.id.into();
+        let actual: AudioQuality = media.id.into();
+        self.audio_quality = actual;
 
         let (url, content_length) = media
             .url_with_content_length
@@ -288,6 +305,8 @@ impl AudioTask {
             self.content_length = content_length;
             self.chunks = chunks;
         }
+
+        AudioPrepareOutcome::Prepared { requested, actual }
     }
 
     pub fn mark_uncompleted(&mut self) {
@@ -314,7 +333,10 @@ impl AudioTask {
 
         let m4a_path = episode_dir.join(format!("{filename}.m4a"));
         let file_exist_action = download_task.app.get_config().read().file_exist_action;
-        if file_exist_action == FileExistAction::Skip && m4a_path.exists() {
+        if !progress.audio_process_task.selected
+            && file_exist_action == FileExistAction::Skip
+            && m4a_path.exists()
+        {
             tracing::debug!("音频文件已存在，跳过下载");
             download_task.update_progress(|p| {
                 p.audio_task.skipped = true;
@@ -434,7 +456,7 @@ impl AudioTask {
 }
 
 #[derive(Debug, Clone)]
-struct MediaForPrepare {
+pub(crate) struct MediaForPrepare {
     pub id: i64,
     pub url_with_content_length: Vec<(String, u64)>,
 }
@@ -452,11 +474,9 @@ fn select_exact_match_media(
 }
 
 fn select_media_by_priority(
-    app: &AppHandle,
+    quality_priority: &[AudioQuality],
     medias: &[MediaForPrepare],
 ) -> Option<MediaForPrepare> {
-    let quality_priority = app.get_config().read().audio_quality_priority.clone();
-
     let priority_map: HashMap<&AudioQuality, usize> = quality_priority
         .iter()
         .enumerate()

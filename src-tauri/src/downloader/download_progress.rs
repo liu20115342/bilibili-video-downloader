@@ -13,13 +13,18 @@ use tracing::instrument;
 use uuid::Uuid;
 
 use crate::{
-    config::{AudioOutputFormat, Config, DownloadMode},
+    config::{AudioOutputFormat, Config, DownloadMode, FileExistAction},
     downloader::{
         download_task::DownloadTask,
         tasks::{
-            audio_process_task::AudioProcessTask, audio_task::AudioTask, cover_task::CoverTask,
-            danmaku_task::DanmakuTask, json_task::JsonTask, nfo_task::NfoTask,
-            subtitle_task::SubtitleTask, video_process_task::VideoProcessTask,
+            audio_process_task::{AudioProcessTask, TempFileGuard},
+            audio_task::{AudioPrepareOutcome, AudioTask},
+            cover_task::CoverTask,
+            danmaku_task::DanmakuTask,
+            json_task::JsonTask,
+            nfo_task::NfoTask,
+            subtitle_task::SubtitleTask,
+            video_process_task::VideoProcessTask,
             video_task::VideoTask,
         },
     },
@@ -223,6 +228,9 @@ impl DownloadProgress {
     #[allow(clippy::too_many_lines)]
     pub async fn process(&mut self, download_task: &Arc<DownloadTask>) -> eyre::Result<()> {
         let app = &download_task.app;
+        self.fail_reason = None;
+        download_task.update_progress(|p| p.fail_reason = None);
+
         let _ = DownloadEvent::ProgressPreparing {
             task_id: self.task_id.clone(),
         }
@@ -244,6 +252,18 @@ impl DownloadProgress {
         std::fs::create_dir_all(&self.episode_dir)
             .wrap_err(format!("创建目录`{}`失败", self.episode_dir.display()))?;
 
+        // F4 Bug 3: AudioOnly 模式下按最终输出文件扩展名判断是否跳过下载和后处理
+        let file_exist_action = app.get_config().read().file_exist_action;
+        if self.try_skip_existing_audio_output(file_exist_action) {
+            tracing::debug!("目标音频文件已存在，跳过音频下载与后处理");
+            let audio_task = self.audio_task.clone();
+            let audio_process_task = self.audio_process_task.clone();
+            download_task.update_progress(|p| {
+                p.audio_task = audio_task;
+                p.audio_process_task = audio_process_task;
+            });
+        }
+
         let mut player_info = None;
         let mut episode_info = None;
 
@@ -252,6 +272,7 @@ impl DownloadProgress {
                 .process(download_task, self)
                 .await
                 .wrap_err("下载视频文件失败")?;
+            self.video_task.completed = true;
             tracing::debug!("视频下载任务完成");
         }
 
@@ -260,6 +281,7 @@ impl DownloadProgress {
                 .process(download_task, self)
                 .await
                 .wrap_err("下载音频文件失败")?;
+            self.audio_task.completed = true;
             tracing::debug!("音频下载任务完成");
         }
 
@@ -275,6 +297,8 @@ impl DownloadProgress {
 
         let video_process_task_is_completed = self.video_process_task.is_completed();
         if self.is_drm && !video_process_task_is_completed {
+            self.video_process_task.skipped = true;
+            self.video_process_task.completed = true;
             download_task.update_progress(|p| {
                 p.video_process_task.skipped = true;
                 p.video_process_task.completed = true;
@@ -285,7 +309,19 @@ impl DownloadProgress {
                 .process(download_task, self, &mut player_info)
                 .await
                 .wrap_err("视频处理失败")?;
+            self.video_process_task.completed = true;
             tracing::debug!("视频处理任务完成");
+        }
+
+        if !self.audio_process_task.is_completed() {
+            let (cover_path, _temp_cover_guard) =
+                self.prefetch_cover_for_audio_process(download_task).await?;
+            let audio_process_task = self.audio_process_task.clone();
+            audio_process_task
+                .process(download_task, self, cover_path.as_deref())
+                .await
+                .wrap_err("音频后处理失败")?;
+            tracing::debug!("音频后处理任务完成");
         }
 
         if !self.danmaku_task.is_completed() {
@@ -293,6 +329,7 @@ impl DownloadProgress {
                 .process(download_task, self)
                 .await
                 .wrap_err("下载弹幕失败")?;
+            self.danmaku_task.completed = true;
             tracing::debug!("弹幕下载任务完成");
         }
 
@@ -301,14 +338,17 @@ impl DownloadProgress {
                 .process(download_task, self, &mut player_info)
                 .await
                 .wrap_err("下载字幕失败")?;
+            self.subtitle_task.completed = true;
             tracing::debug!("字幕下载任务完成");
         }
 
         if !self.cover_task.is_completed() {
-            self.cover_task
+            let _ = self
+                .cover_task
                 .process(download_task, self)
                 .await
                 .wrap_err("下载封面失败")?;
+            self.cover_task.completed = true;
             tracing::debug!("封面下载任务完成");
         }
 
@@ -317,6 +357,7 @@ impl DownloadProgress {
                 .process(download_task, self, &mut episode_info)
                 .await
                 .wrap_err("下载NFO失败")?;
+            self.nfo_task.completed = true;
             tracing::debug!("NFO下载任务完成");
         }
 
@@ -325,6 +366,7 @@ impl DownloadProgress {
                 .process(download_task, self, &mut episode_info)
                 .await
                 .wrap_err("下载JSON元数据失败")?;
+            self.json_task.completed = true;
             tracing::debug!("JSON元数据下载任务完成");
         }
 
@@ -348,6 +390,76 @@ impl DownloadProgress {
         Ok(())
     }
 
+    async fn prefetch_cover_for_audio_process(
+        &mut self,
+        download_task: &Arc<DownloadTask>,
+    ) -> eyre::Result<(Option<PathBuf>, Option<TempFileGuard>)> {
+        let mut cover_path = None;
+        let mut temp_guard = None;
+
+        // If user selected saving a separate cover file, run cover_task BEFORE audio_process_task
+        // and reuse the on-disk cover file directly without downloading twice.
+        if self.cover_task.selected {
+            if !self.cover_task.is_completed() {
+                let saved_path = self
+                    .cover_task
+                    .process(download_task, self)
+                    .await
+                    .wrap_err("下载封面失败")?;
+                self.cover_task.completed = true;
+                tracing::debug!("封面下载任务完成（已提前执行以供音频内嵌复用）");
+                if self.audio_process_task.embed_cover {
+                    cover_path = Some(saved_path);
+                }
+            } else if self.audio_process_task.embed_cover {
+                cover_path = CoverTask::find_existing_cover_path(&self.episode_dir, &self.filename);
+            }
+        }
+
+        if cover_path.is_none()
+            && self.audio_process_task.embed_cover
+            && !self.cover_task.url.is_empty()
+        {
+            let bili_client = download_task.app.get_bili_client();
+            let mut fetched = bili_client
+                .get_cover_data_and_ext(&self.cover_task.url)
+                .await;
+            if fetched.is_err() {
+                // Retry once on transient network error
+                fetched = bili_client
+                    .get_cover_data_and_ext(&self.cover_task.url)
+                    .await;
+            }
+
+            match fetched {
+                Ok((cover_data, ext)) => {
+                    let temp_path = self.episode_dir.join(format!(
+                        "{}.cover.tmp.{}.{ext}",
+                        self.filename,
+                        Uuid::new_v4()
+                    ));
+                    if let Err(err) = std::fs::write(&temp_path, cover_data) {
+                        tracing::warn!(
+                            "写入临时封面文件`{}`失败，将继续执行音频后处理（不含封面）: {err}",
+                            temp_path.display()
+                        );
+                    } else {
+                        let guard = TempFileGuard::new(temp_path.clone());
+                        cover_path = Some(temp_path);
+                        temp_guard = Some(guard);
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "下载音频内嵌封面失败，将继续执行音频后处理（不含封面）: {err:#}"
+                    );
+                }
+            }
+        }
+
+        Ok((cover_path, temp_guard))
+    }
+
     #[instrument(level = "error", skip_all)]
     async fn prepare(&mut self, app: &AppHandle) -> eyre::Result<()> {
         let video_selected = self.video_task.selected;
@@ -355,8 +467,12 @@ impl DownloadProgress {
         let audio_selected = self.audio_task.selected;
         let audio_completed = self.audio_task.completed;
 
-        if (!video_selected && !audio_selected) || (video_completed && audio_completed) {
-            // 如果视频和音频都没有选中，或者都已经完成，则更新需要格式化的字段就返回
+        let need_prepare_video = video_selected && !video_completed;
+        let need_prepare_audio = audio_selected && !audio_completed;
+
+        if !need_prepare_video && !need_prepare_audio {
+            // 如果视频和音频都不需要准备（例如已下载完音频、仅需恢复后处理），同步输出格式并更新格式化字段
+            self.sync_audio_output_format_and_dolby_notice();
             self.update_fmt_fields(app)
                 .wrap_err("更新需要格式化的字段失败")?;
             return Ok(());
@@ -376,14 +492,13 @@ impl DownloadProgress {
 
                 self.is_preview = !media_url.durl.is_empty() && media_url.dash.video.is_empty();
 
-                if video_selected && !video_completed {
-                    // 如果视频被选中且未完成，则准备视频任务
+                if need_prepare_video {
                     self.video_task.prepare_normal(app, &media_url).await?;
                 }
 
-                if audio_selected && !audio_completed {
-                    // 如果音频被选中且未完成，则准备音频任务
-                    self.audio_task.prepare_normal(app, &media_url).await;
+                if need_prepare_audio {
+                    let outcome = self.audio_task.prepare_normal(app, &media_url).await;
+                    self.apply_audio_prepare_outcome(outcome)?;
                 }
             }
             EpisodeType::Bangumi => {
@@ -392,16 +507,17 @@ impl DownloadProgress {
                     .await
                     .wrap_err("获取番剧视频链接失败")?;
 
+                self.is_drm = media_url.is_drm;
                 self.is_preview = media_url.is_preview != 0;
+                self.check_audio_only_drm()?;
 
-                if video_selected && !video_completed {
-                    // 如果视频被选中且未完成，则准备视频任务
+                if need_prepare_video {
                     self.video_task.prepare_bangumi(app, &media_url).await?;
                 }
 
-                if audio_selected && !audio_completed {
-                    // 如果音频被选中且未完成，则准备音频任务
-                    self.audio_task.prepare_bangumi(app, &media_url).await;
+                if need_prepare_audio {
+                    let outcome = self.audio_task.prepare_bangumi(app, &media_url).await;
+                    self.apply_audio_prepare_outcome(outcome)?;
                 }
             }
             EpisodeType::Cheese => {
@@ -415,15 +531,15 @@ impl DownloadProgress {
 
                 self.is_drm = media_url.is_drm;
                 self.is_preview = media_url.is_preview != 0;
+                self.check_audio_only_drm()?;
 
-                if video_selected && !video_completed {
-                    // 如果视频被选中且未完成，则准备视频任务
+                if need_prepare_video {
                     self.video_task.prepare_cheese(app, &media_url).await?;
                 }
 
-                if audio_selected && !audio_completed {
-                    // 如果音频被选中且未完成，则准备音频任务
-                    self.audio_task.prepare_cheese(app, &media_url).await;
+                if need_prepare_audio {
+                    let outcome = self.audio_task.prepare_cheese(app, &media_url).await;
+                    self.apply_audio_prepare_outcome(outcome)?;
                 }
             }
         }
@@ -432,6 +548,85 @@ impl DownloadProgress {
             .wrap_err("更新需要格式化的字段失败")?;
 
         Ok(())
+    }
+
+    pub fn is_audio_only(&self) -> bool {
+        !self.video_task.selected && self.audio_task.selected
+    }
+
+    pub fn push_notice(&mut self, notice: TaskNotice) {
+        if !self.notices.contains(&notice) {
+            self.notices.push(notice);
+        }
+    }
+
+    pub fn check_audio_only_drm(&mut self) -> eyre::Result<()> {
+        if self.is_drm && self.is_audio_only() {
+            self.fail_reason = Some(TaskFailReason::DrmProtected);
+            return Err(eyre!("该资源受版权保护(DRM)，无法在纯音频模式下下载"));
+        }
+        Ok(())
+    }
+
+    pub fn sync_audio_output_format_and_dolby_notice(&mut self) {
+        if !self.audio_process_task.selected {
+            return;
+        }
+        if self.audio_task.audio_quality == AudioQuality::AudioDolby
+            && matches!(
+                self.audio_process_task.output_format,
+                AudioOutputFormat::Mp3 | AudioOutputFormat::Flac
+            )
+        {
+            self.audio_process_task.actual_output_format = Some(AudioOutputFormat::Original);
+            self.push_notice(TaskNotice::DolbyKeptOriginal);
+        } else {
+            self.audio_process_task.actual_output_format =
+                Some(self.audio_process_task.output_format);
+        }
+    }
+
+    pub fn apply_audio_prepare_outcome(
+        &mut self,
+        outcome: AudioPrepareOutcome,
+    ) -> eyre::Result<()> {
+        match outcome {
+            AudioPrepareOutcome::NoAudioTrack => {
+                if self.is_audio_only() {
+                    self.fail_reason = Some(TaskFailReason::NoAudioTrack);
+                    return Err(eyre!("该视频没有独立的音频轨道，无法使用纯音频模式下载"));
+                }
+                self.audio_task.skipped = true;
+                self.audio_task.completed = true;
+                Ok(())
+            }
+            AudioPrepareOutcome::Prepared { requested, actual } => {
+                if requested != AudioQuality::Unknown && requested != actual {
+                    self.push_notice(TaskNotice::QualityFallback { requested, actual });
+                }
+                self.sync_audio_output_format_and_dolby_notice();
+                Ok(())
+            }
+        }
+    }
+
+    pub fn try_skip_existing_audio_output(&mut self, file_exist_action: FileExistAction) -> bool {
+        if file_exist_action != FileExistAction::Skip || !self.audio_process_task.selected {
+            return false;
+        }
+        let target_ext = self.target_audio_ext();
+        let final_filename = format!("{}.{target_ext}", self.filename);
+        let final_path = self.episode_dir.join(&final_filename);
+        if !final_path.is_file() {
+            return false;
+        }
+
+        self.audio_task.skipped = true;
+        self.audio_task.completed = true;
+        self.audio_process_task.skipped = true;
+        self.audio_process_task.completed = true;
+        self.audio_process_task.output_filename = Some(final_filename);
+        true
     }
 
     #[instrument(level = "error", skip_all)]
@@ -1364,5 +1559,118 @@ mod tests {
             progresses[0].fav_title.as_deref(),
             Some("My Favorites Folder")
         );
+    }
+
+    #[test]
+    fn audio_only_no_audio_track_fails_with_structured_reason_while_video_and_audio_skips() {
+        // AudioOnly mode -> explicit failure with NoAudioTrack
+        let mut audio_only = DownloadProgress::default();
+        audio_only.video_task.selected = false;
+        audio_only.audio_task.selected = true;
+        audio_only.audio_process_task.selected = true;
+
+        let err = audio_only
+            .apply_audio_prepare_outcome(AudioPrepareOutcome::NoAudioTrack)
+            .expect_err("AudioOnly without audio track must fail");
+        assert!(err.to_string().contains("没有独立的音频轨道"));
+        assert_eq!(audio_only.fail_reason, Some(TaskFailReason::NoAudioTrack));
+        assert!(!audio_only.audio_task.completed);
+
+        // VideoAndAudio mode -> graceful skip
+        let mut video_and_audio = DownloadProgress::default();
+        video_and_audio.video_task.selected = true;
+        video_and_audio.audio_task.selected = true;
+
+        video_and_audio
+            .apply_audio_prepare_outcome(AudioPrepareOutcome::NoAudioTrack)
+            .expect("VideoAndAudio without audio track should gracefully skip");
+        assert_eq!(video_and_audio.fail_reason, None);
+        assert!(video_and_audio.audio_task.skipped);
+        assert!(video_and_audio.audio_task.completed);
+    }
+
+    #[test]
+    fn audio_only_drm_fails_with_drm_protected_reason() {
+        let mut progress = DownloadProgress {
+            is_drm: true,
+            ..Default::default()
+        };
+        progress.video_task.selected = false;
+        progress.audio_task.selected = true;
+
+        let _ = progress
+            .check_audio_only_drm()
+            .expect_err("DRM in AudioOnly mode must fail");
+        assert_eq!(progress.fail_reason, Some(TaskFailReason::DrmProtected));
+    }
+
+    #[test]
+    fn dolby_override_and_quality_fallback_notices_are_recorded_and_deduplicated() {
+        let mut progress = DownloadProgress::default();
+        progress.video_task.selected = false;
+        progress.audio_task.selected = true;
+        progress.audio_task.audio_quality = AudioQuality::AudioDolby;
+        progress.audio_process_task.selected = true;
+        progress.audio_process_task.output_format = AudioOutputFormat::Mp3;
+
+        let outcome = AudioPrepareOutcome::Prepared {
+            requested: AudioQuality::AudioHiRes,
+            actual: AudioQuality::AudioDolby,
+        };
+        progress.apply_audio_prepare_outcome(outcome).unwrap();
+        // Calling twice (e.g. retry) must not duplicate notices
+        progress.apply_audio_prepare_outcome(outcome).unwrap();
+
+        assert_eq!(
+            progress.audio_process_task.actual_output_format,
+            Some(AudioOutputFormat::Original)
+        );
+        assert_eq!(progress.target_audio_ext(), "m4a");
+        assert_eq!(
+            progress.notices,
+            vec![
+                TaskNotice::QualityFallback {
+                    requested: AudioQuality::AudioHiRes,
+                    actual: AudioQuality::AudioDolby,
+                },
+                TaskNotice::DolbyKeptOriginal,
+            ]
+        );
+    }
+
+    #[test]
+    fn skip_existing_audio_output_checks_final_extension_and_skips_download_and_transcode() {
+        let dir = std::env::temp_dir().join(format!("bvd-f4-bug3-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing_mp3 = dir.join("track.mp3");
+        std::fs::write(&existing_mp3, b"existing-mp3").unwrap();
+
+        let mut progress = DownloadProgress {
+            episode_dir: dir.clone(),
+            filename: "track".to_string(),
+            ..Default::default()
+        };
+        progress.video_task.selected = false;
+        progress.audio_task.selected = true;
+        progress.audio_process_task.selected = true;
+        progress.audio_process_task.output_format = AudioOutputFormat::Mp3;
+
+        // Overwrite mode does not skip
+        assert!(!progress.try_skip_existing_audio_output(FileExistAction::Overwrite));
+        assert!(!progress.audio_task.skipped);
+
+        // Skip mode detects existing track.mp3 and skips both audio download & transcode
+        assert!(progress.try_skip_existing_audio_output(FileExistAction::Skip));
+        assert!(progress.audio_task.skipped);
+        assert!(progress.audio_task.completed);
+        assert!(progress.audio_process_task.skipped);
+        assert!(progress.audio_process_task.completed);
+        assert_eq!(
+            progress.audio_process_task.output_filename.as_deref(),
+            Some("track.mp3")
+        );
+        assert!(progress.is_completed());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -39,6 +39,12 @@ impl VideoProcessTask {
             || self.completed
     }
 
+    /// Defensive guard (F4 Bug 1): never run video processing or touch `.mp4`/`.m4a`
+    /// when `video_task` is not selected.
+    pub fn should_skip_for_progress(progress: &DownloadProgress) -> bool {
+        !progress.video_task.selected
+    }
+
     #[instrument(level = "error", skip_all)]
     pub async fn process(
         &self,
@@ -46,13 +52,23 @@ impl VideoProcessTask {
         progress: &DownloadProgress,
         player_info: &mut Option<PlayerInfo>,
     ) -> eyre::Result<()> {
-        let embed_selected = self.embed_chapter_selected || self.embed_skip_selected;
+        if Self::should_skip_for_progress(progress) {
+            tracing::debug!("未选择下载视频，跳过视频处理任务以保护同目录音视频文件");
+            download_task.update_progress(|p| {
+                p.video_process_task.skipped = true;
+                p.video_process_task.completed = true;
+            });
+            return Ok(());
+        }
 
-        if self.merge_selected && embed_selected {
+        let embed_selected = self.embed_chapter_selected || self.embed_skip_selected;
+        let can_merge = self.merge_selected && progress.audio_task.selected;
+
+        if can_merge && embed_selected {
             self.merge_and_embed(download_task, progress, player_info)
                 .await
                 .wrap_err("自动合并+嵌入章节元数据失败")?;
-        } else if self.merge_selected {
+        } else if can_merge {
             self.merge(download_task, progress)
                 .await
                 .wrap_err("自动合并失败")?;
@@ -60,6 +76,11 @@ impl VideoProcessTask {
             self.embed(download_task, progress, player_info)
                 .await
                 .wrap_err("嵌入章节元数据失败")?;
+        } else {
+            download_task.update_progress(|p| {
+                p.video_process_task.skipped = true;
+                p.video_process_task.completed = true;
+            });
         }
 
         Ok(())
@@ -72,6 +93,14 @@ impl VideoProcessTask {
         progress: &DownloadProgress,
         player_info: &mut Option<PlayerInfo>,
     ) -> eyre::Result<()> {
+        if !progress.video_task.selected || !progress.audio_task.selected {
+            download_task.update_progress(|p| {
+                p.video_process_task.skipped = true;
+                p.video_process_task.completed = true;
+            });
+            return Ok(());
+        }
+
         let (episode_dir, filename) = (&progress.episode_dir, &progress.filename);
 
         let ffmpeg_program = utils::get_ffmpeg_program().wrap_err("获取FFmpeg程序路径失败")?;
@@ -174,6 +203,14 @@ impl VideoProcessTask {
         download_task: &Arc<DownloadTask>,
         progress: &DownloadProgress,
     ) -> eyre::Result<()> {
+        if !progress.video_task.selected || !progress.audio_task.selected {
+            download_task.update_progress(|p| {
+                p.video_process_task.skipped = true;
+                p.video_process_task.completed = true;
+            });
+            return Ok(());
+        }
+
         let (episode_dir, filename) = (&progress.episode_dir, &progress.filename);
 
         let video_path = episode_dir.join(format!("{filename}.mp4"));
@@ -386,5 +423,40 @@ impl VideoProcessTask {
             .wrap_err(format!("保存章节元数据到`{}`失败", metadata_path.display()))?;
 
         Ok(Some(metadata_path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_skips_when_video_task_unselected_and_preserves_existing_mp4_and_m4a() {
+        let dir = std::env::temp_dir().join(format!("bvd-f4-bug1-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mp4 = dir.join("ep.mp4");
+        let m4a = dir.join("ep.m4a");
+        std::fs::write(&mp4, b"existing-mp4").unwrap();
+        std::fs::write(&m4a, b"existing-m4a").unwrap();
+
+        let mut progress = DownloadProgress {
+            episode_dir: dir.clone(),
+            filename: "ep".to_string(),
+            ..Default::default()
+        };
+        progress.video_task.selected = false;
+        progress.audio_task.selected = true;
+        // Even if merge_selected were somehow left true on a legacy/restored task
+        progress.video_process_task.merge_selected = true;
+
+        assert!(VideoProcessTask::should_skip_for_progress(&progress));
+        assert!(mp4.is_file());
+        assert!(m4a.is_file());
+
+        // When video_task IS selected, guard does not skip
+        progress.video_task.selected = true;
+        assert!(!VideoProcessTask::should_skip_for_progress(&progress));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

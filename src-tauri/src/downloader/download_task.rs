@@ -1,4 +1,4 @@
-﻿use std::{sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use eyre::WrapErr;
 use parking_lot::RwLock;
@@ -14,7 +14,9 @@ use crate::{
     downloader::episode_type::EpisodeType,
     events::DownloadEvent,
     extensions::{AppHandleExt, EyreReportToMessage},
-    types::create_download_task_params::CreateDownloadTaskParams,
+    types::{
+        create_download_task_params::CreateDownloadTaskParams, task_fail_reason::TaskFailReason,
+    },
 };
 
 use super::{download_progress::DownloadProgress, download_task_state::DownloadTaskState};
@@ -309,6 +311,22 @@ impl DownloadTask {
             let err_title = "下载失败";
             let message = err.to_message();
             tracing::error!(err_title, message);
+
+            let structured_fail_reason = progress.fail_reason.clone();
+            let notices = progress.notices.clone();
+            let root_detail = err.root_cause().to_string();
+            self.update_progress(|p| {
+                if p.fail_reason.is_none() {
+                    p.fail_reason = structured_fail_reason.or(Some(TaskFailReason::Other {
+                        detail: root_detail,
+                    }));
+                }
+                for notice in &notices {
+                    if !p.notices.contains(notice) {
+                        p.notices.push(notice.clone());
+                    }
+                }
+            });
 
             self.set_state(DownloadTaskState::Failed);
 
