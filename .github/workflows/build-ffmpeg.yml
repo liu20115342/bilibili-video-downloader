@@ -1,0 +1,122 @@
+name: "build-ffmpeg"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos-arm64:
+    name: Build macOS arm64
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build minimal static LGPLv2.1+ FFmpeg (macos-arm64)
+        run: ./scripts/build-ffmpeg.sh --target macos-arm64
+
+      - name: Upload macos-arm64 binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-macos-arm64
+          path: src-tauri/ffmpeg/com.lanyeeee.bilibili-video-downloader-ffmpeg-aarch64-apple-darwin
+
+  build-macos-x64:
+    name: Build macOS x64
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install nasm for x86_64 SIMD assembly
+        run: brew install nasm
+
+      - name: Build minimal static LGPLv2.1+ FFmpeg (macos-x64)
+        run: ./scripts/build-ffmpeg.sh --target macos-x64
+
+      - name: Upload macos-x64 binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-macos-x64
+          path: src-tauri/ffmpeg/com.lanyeeee.bilibili-video-downloader-ffmpeg-x86_64-apple-darwin
+
+  build-linux-x64:
+    name: Build Linux x64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential nasm curl xz-utils file
+
+      - name: Build minimal static LGPLv2.1+ FFmpeg (linux-x64)
+        run: ./scripts/build-ffmpeg.sh --target linux-x64
+
+      - name: Upload linux-x64 binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-linux-x64
+          path: src-tauri/ffmpeg/com.lanyeeee.bilibili-video-downloader-ffmpeg-x86_64-unknown-linux-gnu
+
+  build-windows-x64:
+    name: Build Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSYS2 (UCRT64)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-nasm
+            make
+            diffutils
+            tar
+            xz
+            curl
+            file
+
+      - name: Build minimal static LGPLv2.1+ FFmpeg (windows-x64)
+        shell: msys2 {0}
+        run: ./scripts/build-ffmpeg.sh --target windows-x64
+
+      - name: Upload windows-x64 binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-windows-x64
+          path: src-tauri/ffmpeg/com.lanyeeee.bilibili-video-downloader-ffmpeg-x86_64-pc-windows-msvc.exe
+
+  bundle-binaries:
+    name: Bundle 4-platform FFmpeg artifacts
+    needs: [build-macos-arm64, build-macos-x64, build-linux-x64, build-windows-x64]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ffmpeg-*
+          path: ffmpeg-bundle
+          merge-multiple: true
+
+      - name: Summarize sizes and checksums
+        run: |
+          echo "### Minimal Static LGPLv2.1+ FFmpeg Binaries" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          ls -lh ffmpeg-bundle/ >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          sha256sum ffmpeg-bundle/* >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          ls -lh ffmpeg-bundle/
+          sha256sum ffmpeg-bundle/*
+
+      - name: Upload combined 4-platform bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-all-platforms
+          path: ffmpeg-bundle/*
