@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { PhDownloadSimple } from '@phosphor-icons/vue'
+import { PhDownloadSimple, PhMusicNotes } from '@phosphor-icons/vue'
 
 const props = defineProps<{
   startX: number
   startY: number
   endX: number
   endY: number
+  audioOnly?: boolean
   onAnimationEnd: () => void
 }>()
 
@@ -20,12 +21,12 @@ const cssVars = {
 <template>
   <div class="fly-icon animate" :style="cssVars" @animationend="onAnimationEnd">
     <PhDownloadSimple :size="20" weight="fill" />
+    <PhMusicNotes v-if="audioOnly" class="audio-badge" :size="12" weight="fill" />
   </div>
 </template>
 
 <style scoped>
 .fly-icon {
-  position: fixed;
   z-index: 9999;
   border-radius: 50%;
   background-color: #0ea5e9;
@@ -36,12 +37,22 @@ const cssVars = {
   width: 32px;
   height: 32px;
   pointer-events: none;
+  position: fixed;
 
   left: var(--start-x);
   top: var(--start-y);
 
   transform: translate(-50%, -50%);
   opacity: 1;
+}
+
+.audio-badge {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  background: #0f766e;
+  border-radius: 50%;
+  padding: 1px;
 }
 
 .fly-icon.animate {

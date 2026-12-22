@@ -6,8 +6,22 @@ import { useEpisodeDropdown, useEpisodeSelection } from '../../../utils.tsx'
 import { NButton, NDropdown, NPagination, NSelect, SelectOption } from 'naive-ui'
 import { searchPaneRefKey } from '../../../injection_keys.ts'
 import FavCard from './FavCard.vue'
+import DownloadModeSwitch from '../../../components/DownloadModeSwitch.vue'
+import { useStore } from '../../../store.ts'
+import { getBatchDownloadLabel, isAudioOnlyMode } from '../../../downloadMode.ts'
 
 const favInfo = defineModel<FavInfo>('favInfo', { required: true })
+const props = withDefaults(
+  defineProps<{
+    showModeSwitch?: boolean
+  }>(),
+  {
+    showModeSwitch: true,
+  },
+)
+
+const store = useStore()
+const batchDownloadLabel = computed(() => getBatchDownloadLabel(isAudioOnlyMode(store.config)))
 
 const searchPaneRef = inject(searchPaneRefKey)
 
@@ -143,7 +157,13 @@ async function downloadNormalEpisode(aid: number) {
     return
   }
   // 创建下载任务
-  await commands.createDownloadTasks({ Normal: { info: result.data, aid_cid_pairs: [[aid, null]] } })
+  await commands.createDownloadTasks({
+    Normal: {
+      info: result.data,
+      aid_cid_pairs: [[aid, null]],
+      fav_title: favInfo.value.info.title,
+    },
+  })
 }
 
 async function downloadCheckedEpisodes() {
@@ -215,7 +235,14 @@ function useFavCard(
     <div class="flex gap-2 m-2 box-border">
       <n-pagination :page-count="pageCount" :page="currentPage" @update:page="getFav($event)" />
       <n-select class="w-40%" size="small" v-model:value="selectedMediaListId" :options="selectOptions" />
-      <n-button class="ml-auto" size="small" type="primary" @click="downloadCheckedEpisodes">下载勾选视频</n-button>
+      <DownloadModeSwitch v-if="props.showModeSwitch" class="ml-auto" />
+      <n-button
+        :class="props.showModeSwitch ? '' : 'ml-auto'"
+        size="small"
+        type="primary"
+        @click="downloadCheckedEpisodes">
+        {{ batchDownloadLabel }}
+      </n-button>
     </div>
 
     <n-dropdown

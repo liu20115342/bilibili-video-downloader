@@ -4,6 +4,12 @@ import { commands, NormalInfo, PageInNormalEp, PageInNormal } from '../../../bin
 import { EpisodeInfo } from './EpisodeCard.vue'
 import { ensureHttps, playTaskToQueueAnimation } from '../../../utils.tsx'
 import { NButton } from 'naive-ui'
+import { computed } from 'vue'
+import { useStore } from '../../../store.ts'
+import { isAudioOnlyMode } from '../../../downloadMode.ts'
+
+const store = useStore()
+const downloadPartLabel = computed(() => (isAudioOnlyMode(store.config) ? '下载该分P音频' : '下载该分P'))
 
 const props = defineProps<{
   info: NormalInfo
@@ -45,7 +51,7 @@ function handleDownloadClick(aid: number, cid: number, event: MouseEvent) {
           size="tiny"
           type="primary"
           @click="handleDownloadClick(episodeInfo.aid, page.cid, $event)">
-          下载该分P
+          {{ downloadPartLabel }}
         </n-button>
       </div>
     </div>

@@ -21,6 +21,7 @@ import { extractBvid, extractAid, extractEpId, extractSeasonId, extractUid, extr
 import { useStore } from '../../store.ts'
 import UserVideoPanel from './components/UserVideoPanel.vue'
 import FavPanel from '../FavPane/components/FavPanel.vue'
+import DownloadModeSwitch from '../../components/DownloadModeSwitch.vue'
 
 export type SearchType = 'Auto' | 'Normal' | 'Bangumi' | 'Cheese' | 'UserVideo' | 'Fav'
 
@@ -329,32 +330,35 @@ defineExpose({ search })
 
 <template>
   <div class="h-full flex flex-col">
-    <n-input-group class="box-border px-2 pt-2">
-      <FloatLabelInput
-        :label="searchLabel"
-        size="small"
-        v-model:value="searchInput"
-        clearable
-        @keydown.enter="search(searchInput.trim(), searchTypeSelected)" />
-      <n-select
-        class="w-15%"
-        v-model:value="searchTypeSelected"
-        :options="searchTypeOptions"
-        :show-checkmark="false"
-        size="small" />
-      <n-button
-        :loading="searching"
-        type="primary"
-        size="small"
-        class="w-10%"
-        @click="search(searchInput.trim(), searchTypeSelected)">
-        <template #icon>
-          <n-icon size="22">
-            <PhMagnifyingGlass weight="bold" />
-          </n-icon>
-        </template>
-      </n-button>
-    </n-input-group>
+    <div class="flex items-center gap-2 box-border px-2 pt-2">
+      <n-input-group class="flex-1">
+        <FloatLabelInput
+          :label="searchLabel"
+          size="small"
+          v-model:value="searchInput"
+          clearable
+          @keydown.enter="search(searchInput.trim(), searchTypeSelected)" />
+        <n-select
+          class="w-15%"
+          v-model:value="searchTypeSelected"
+          :options="searchTypeOptions"
+          :show-checkmark="false"
+          size="small" />
+        <n-button
+          :loading="searching"
+          type="primary"
+          size="small"
+          class="w-10%"
+          @click="search(searchInput.trim(), searchTypeSelected)">
+          <template #icon>
+            <n-icon size="22">
+              <PhMagnifyingGlass weight="bold" />
+            </n-icon>
+          </template>
+        </n-button>
+      </n-input-group>
+      <DownloadModeSwitch />
+    </div>
     <div class="overflow-auto h-full" v-if="searchResult !== undefined">
       <NormalSeasonPanel
         v-if="'Normal' in searchResult && searchResult.Normal.ugc_season !== null"
@@ -364,7 +368,7 @@ defineExpose({ search })
       <BangumiPanel v-else-if="'Bangumi' in searchResult" :bangumi-result="searchResult.Bangumi" />
       <CheesePanel v-else-if="'Cheese' in searchResult" :cheese-result="searchResult.Cheese" />
       <UserVideoPanel v-else-if="'UserVideo' in searchResult" v-model:user-video-result="searchResult.UserVideo" />
-      <FavPanel v-else-if="'Fav' in searchResult" :fav-info="searchResult.Fav" />
+      <FavPanel v-else-if="'Fav' in searchResult" :fav-info="searchResult.Fav" :show-mode-switch="false" />
     </div>
   </div>
 </template>

@@ -6,8 +6,13 @@ import { PartialSelectionOptions, SelectionArea } from '@viselect/vue'
 import { searchPaneRefKey } from '../../../injection_keys.ts'
 import WatchLaterCard from './WatchLaterCard.vue'
 import { NButton, NDropdown, NPagination } from 'naive-ui'
+import DownloadModeSwitch from '../../../components/DownloadModeSwitch.vue'
+import { useStore } from '../../../store.ts'
+import { getBatchDownloadLabel, isAudioOnlyMode } from '../../../downloadMode.ts'
 
 const watchLaterInfo = defineModel<WatchLaterInfo>('watchLaterInfo', { required: true })
+const store = useStore()
+const batchDownloadLabel = computed(() => getBatchDownloadLabel(isAudioOnlyMode(store.config)))
 
 const searchPaneRef = inject(searchPaneRefKey)
 
@@ -171,7 +176,8 @@ function useWatchLaterCard(
 
     <div class="flex gap-2 m-2 box-border">
       <n-pagination :page-count="pageCount" :page="currentPage" @update:page="getWatchLaterInfo($event)" />
-      <n-button class="ml-auto" size="small" type="primary" @click="downloadCheckedEpisodes">下载勾选视频</n-button>
+      <DownloadModeSwitch class="ml-auto" />
+      <n-button size="small" type="primary" @click="downloadCheckedEpisodes">{{ batchDownloadLabel }}</n-button>
     </div>
 
     <n-dropdown

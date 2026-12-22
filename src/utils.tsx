@@ -5,6 +5,8 @@ import { SelectionEvent } from '@viselect/vue'
 import TaskToQueueAnimation from './components/TaskToQueueAnimation.vue'
 import { EpisodeInfo } from './panes/SearchPane/components/EpisodeCard.vue'
 import { AudioQuality, CodecType, VideoQuality } from './bindings'
+import { useStore } from './store.ts'
+import { isAudioOnlyMode } from './downloadMode.ts'
 
 export function extractAid(url: string): number | undefined {
   const parsedUrl = new URL(url)
@@ -186,11 +188,13 @@ export function playTaskToQueueAnimation(from: Element, to: Element) {
   const container = document.createElement('div')
   document.body.appendChild(container)
 
+  const store = useStore()
   const taskToQueueAnimation = h(TaskToQueueAnimation, {
     startX: startRect.left + startRect.width / 2,
     startY: startRect.top + startRect.height / 2,
     endX: endRect.left + endRect.width / 2,
     endY: endRect.top + endRect.height / 2,
+    audioOnly: isAudioOnlyMode(store.config),
     onAnimationEnd: () => {
       render(null, container)
       document.body.removeChild(container)

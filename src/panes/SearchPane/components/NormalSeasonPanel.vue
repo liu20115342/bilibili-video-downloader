@@ -6,11 +6,16 @@ import CollectionCard from './CollectionCard.vue'
 import { useEpisodeCard, useEpisodeDropdown, useEpisodeSelection } from '../../../utils.tsx'
 import { NButton, NCollapseTransition, NDropdown, NTab, NTabs } from 'naive-ui'
 import EpisodeCard, { EpisodeInfo } from './EpisodeCard.vue'
+import { useStore } from '../../../store.ts'
+import { getBatchDownloadLabel, isAudioOnlyMode } from '../../../downloadMode.ts'
 
 const props = defineProps<{
   ugcSeason: UgcSeason
   normalResult: NormalSearchResult
 }>()
+
+const store = useStore()
+const batchDownloadLabel = computed(() => getBatchDownloadLabel(isAudioOnlyMode(store.config)))
 
 const collectionCardShowing = ref<boolean>(false)
 
@@ -182,7 +187,9 @@ async function downloadCheckedEpisodes() {
         <n-button class="ml-auto mb-2" size="small" @click="collectionCardShowing = !collectionCardShowing">
           {{ collectionCardShowing ? '隐藏合集' : '显示合集' }}
         </n-button>
-        <n-button class="mx-2 mb-2" size="small" type="primary" @click="downloadCheckedEpisodes">下载勾选视频</n-button>
+        <n-button class="mx-2 mb-2" size="small" type="primary" @click="downloadCheckedEpisodes">
+          {{ batchDownloadLabel }}
+        </n-button>
       </template>
     </n-tabs>
 
