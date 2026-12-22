@@ -814,8 +814,8 @@ impl DownloadProgress {
         }
     }
 
-    pub fn resolve_output_file(&self) -> eyre::Result<(PathBuf, String)> {
-        let filename = if let Some(output_filename) = self
+    fn expected_output_filename(&self) -> eyre::Result<String> {
+        if let Some(output_filename) = self
             .audio_process_task
             .output_filename
             .as_deref()
@@ -824,40 +824,43 @@ impl DownloadProgress {
             if !is_safe_single_filename(output_filename) {
                 return Err(eyre!("输出文件名包含非法路径成分: {output_filename}"));
             }
-            output_filename.to_string()
-        } else {
-            let ext = if !self.video_task.selected && self.audio_task.selected {
-                if self.audio_process_task.selected {
-                    self.target_audio_ext()
-                } else {
-                    "m4a"
-                }
-            } else {
-                "mp4"
-            };
-            if self.filename.trim().is_empty() {
-                String::new()
-            } else {
-                let candidate = format!("{}.{ext}", self.filename);
-                if !is_safe_single_filename(&candidate) {
-                    return Err(eyre!("输出文件名包含非法路径成分: {candidate}"));
-                }
-                candidate
-            }
-        };
+            return Ok(output_filename.to_string());
+        }
 
+        let ext = if !self.video_task.selected && self.audio_task.selected {
+            if self.audio_process_task.selected {
+                self.target_audio_ext()
+            } else {
+                "m4a"
+            }
+        } else {
+            "mp4"
+        };
+        if self.filename.trim().is_empty() {
+            return Ok(String::new());
+        }
+        let candidate = format!("{}.{ext}", self.filename);
+        if !is_safe_single_filename(&candidate) {
+            return Err(eyre!("输出文件名包含非法路径成分: {candidate}"));
+        }
+        Ok(candidate)
+    }
+
+    pub fn resolve_output_file(&self) -> eyre::Result<(PathBuf, String)> {
+        let filename = self.expected_output_filename()?;
         Ok((self.episode_dir.join(&filename), filename))
     }
 
     /// Pure, filesystem-safe planning helper for `reveal_task_output` (Major #3).
     /// Rejects path traversal and never resolves relative paths when `episode_dir` is empty.
     pub fn plan_reveal_task_output(&self) -> eyre::Result<RevealOutputPlan> {
-        let (output_path, expected_filename) = self.resolve_output_file()?;
+        let expected_filename = self.expected_output_filename()?;
 
         if self.episode_dir.to_string_lossy().trim().is_empty() {
             return Ok(RevealOutputPlan::DirMissing { expected_filename });
         }
 
+        let (output_path, expected_filename) = self.resolve_output_file()?;
         if !expected_filename.is_empty() && output_path.is_file() {
             return Ok(RevealOutputPlan::RevealFile {
                 path: output_path,
