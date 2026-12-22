@@ -1,5 +1,5 @@
 use std::{
-    path::PathBuf,
+    path::{Component, Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -18,9 +18,9 @@ use crate::{
     downloader::{
         download_task::DownloadTask,
         tasks::{
-            audio_process_task::{AudioProcessTask, TempFileGuard},
+            audio_process_task::{AudioProcessOutcome, AudioProcessTask, TempFileGuard},
             audio_task::{AudioPrepareOutcome, AudioTask},
-            cover_task::CoverTask,
+            cover_task::{CoverTask, is_avif_bytes, is_ffmpeg_supported_cover_file},
             danmaku_task::DanmakuTask,
             json_task::JsonTask,
             lyric_task::LyricTask,
@@ -95,6 +95,26 @@ pub struct DownloadProgress {
     pub fail_reason: Option<TaskFailReason>,
     pub notices: Vec<TaskNotice>,
     pub fav_title: Option<String>,
+    /// Actual stream duration in microseconds captured from media_url (`timelength` / `dash.duration`).
+    /// Skipped from serde & specta so `src/bindings.ts` and persisted JSON remain unchanged.
+    #[serde(skip)]
+    #[specta(skip)]
+    pub runtime_duration_us: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevealOutputPlan {
+    RevealFile {
+        path: PathBuf,
+        filename: String,
+    },
+    OpenDir {
+        dir: PathBuf,
+        expected_filename: String,
+    },
+    DirMissing {
+        expected_filename: String,
+    },
 }
 
 impl DownloadProgress {
@@ -179,6 +199,7 @@ impl DownloadProgress {
             fail_reason: None,
             notices: Vec::new(),
             fav_title: None,
+            runtime_duration_us: None,
         };
 
         Ok(progress)
@@ -237,6 +258,7 @@ impl DownloadProgress {
             fail_reason: None,
             notices: Vec::new(),
             fav_title: None,
+            runtime_duration_us: None,
         };
 
         Ok(progress)
@@ -302,6 +324,9 @@ impl DownloadProgress {
         std::fs::create_dir_all(&self.episode_dir)
             .wrap_err(format!("创建目录`{}`失败", self.episode_dir.display()))?;
 
+        // Sweep any leftover stale temp files from a crashed/interrupted previous run
+        cleanup_stale_audio_temp_files(&self.episode_dir, &self.filename);
+
         // F4 Bug 3: AudioOnly 模式下按最终输出文件扩展名判断是否跳过下载和后处理
         let file_exist_action = app.get_config().read().file_exist_action;
         if self.try_skip_existing_audio_output(file_exist_action) {
@@ -355,22 +380,30 @@ impl DownloadProgress {
             });
             tracing::debug!("受版权保护(DRM)，无法处理，已跳过视频处理任务");
         } else if !video_process_task_is_completed {
+            let will_skip = VideoProcessTask::should_skip_for_progress(self);
             self.video_process_task
                 .process(download_task, self, &mut player_info)
                 .await
                 .wrap_err("视频处理失败")?;
+            if will_skip {
+                self.video_process_task.skipped = true;
+            }
             self.video_process_task.completed = true;
             tracing::debug!("视频处理任务完成");
         }
 
         if !self.audio_process_task.is_completed() {
             let (cover_path, _temp_cover_guard) =
-                self.prefetch_cover_for_audio_process(download_task).await?;
+                self.prefetch_cover_for_audio_process(download_task).await;
             let audio_process_task = self.audio_process_task.clone();
-            audio_process_task
+            let outcome = audio_process_task
                 .process(download_task, self, cover_path.as_deref())
                 .await
                 .wrap_err("音频后处理失败")?;
+            if outcome == AudioProcessOutcome::Interrupted {
+                tracing::debug!("音频后处理被中断，提前退出下载流程");
+                return Ok(());
+            }
             tracing::debug!("音频后处理任务完成");
         }
 
@@ -453,33 +486,56 @@ impl DownloadProgress {
     async fn prefetch_cover_for_audio_process(
         &mut self,
         download_task: &Arc<DownloadTask>,
-    ) -> eyre::Result<(Option<PathBuf>, Option<TempFileGuard>)> {
+    ) -> (Option<PathBuf>, Option<TempFileGuard>) {
+        // M-4: Only prefetch cover before AudioProcessTask when embed_cover is enabled.
+        if !self.audio_process_task.embed_cover {
+            return (None, None);
+        }
+
         let mut cover_path = None;
         let mut temp_guard = None;
 
-        // If user selected saving a separate cover file, run cover_task BEFORE audio_process_task
-        // and reuse the on-disk cover file directly without downloading twice.
+        // If user also opted to save a separate cover file, run cover_task early and reuse it
+        // without downloading twice; any download failure degrades gracefully with a warning.
         if self.cover_task.selected {
             if !self.cover_task.is_completed() {
-                let saved_path = self
-                    .cover_task
-                    .process(download_task, self)
-                    .await
-                    .wrap_err("下载封面失败")?;
-                self.cover_task.completed = true;
-                tracing::debug!("封面下载任务完成（已提前执行以供音频内嵌复用）");
-                if self.audio_process_task.embed_cover {
-                    cover_path = Some(saved_path);
+                match self.cover_task.process(download_task, self).await {
+                    Ok(saved_path) => {
+                        self.cover_task.completed = true;
+                        tracing::debug!("封面下载任务完成（已提前执行以供音频内嵌复用）");
+                        if is_ffmpeg_supported_cover_file(&saved_path) {
+                            cover_path = Some(saved_path);
+                        } else {
+                            tracing::warn!(
+                                "封面文件`{}`为FFmpeg不支持的格式（如AVIF），已跳过音频封面内嵌",
+                                saved_path.display()
+                            );
+                            return (None, None);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "提前下载封面失败，将继续执行音频后处理（不含封面）: {err:#}"
+                        );
+                        return (None, None);
+                    }
                 }
-            } else if self.audio_process_task.embed_cover {
-                cover_path = CoverTask::find_existing_cover_path(&self.episode_dir, &self.filename);
+            } else if let Some(existing_path) =
+                CoverTask::find_existing_cover_path(&self.episode_dir, &self.filename)
+            {
+                if is_ffmpeg_supported_cover_file(&existing_path) {
+                    cover_path = Some(existing_path);
+                } else {
+                    tracing::warn!(
+                        "已有封面文件`{}`为FFmpeg不支持的格式（如AVIF），已跳过音频封面内嵌",
+                        existing_path.display()
+                    );
+                    return (None, None);
+                }
             }
         }
 
-        if cover_path.is_none()
-            && self.audio_process_task.embed_cover
-            && !self.cover_task.url.is_empty()
-        {
+        if cover_path.is_none() && !self.cover_task.url.is_empty() {
             let bili_client = download_task.app.get_bili_client();
             let mut fetched = bili_client
                 .get_cover_data_and_ext(&self.cover_task.url)
@@ -493,20 +549,26 @@ impl DownloadProgress {
 
             match fetched {
                 Ok((cover_data, ext)) => {
-                    let temp_path = self.episode_dir.join(format!(
-                        "{}.cover.tmp.{}.{ext}",
-                        self.filename,
-                        Uuid::new_v4()
-                    ));
-                    if let Err(err) = std::fs::write(&temp_path, cover_data) {
+                    if ext.eq_ignore_ascii_case("avif") || is_avif_bytes(&cover_data) {
                         tracing::warn!(
-                            "写入临时封面文件`{}`失败，将继续执行音频后处理（不含封面）: {err}",
-                            temp_path.display()
+                            "检测到AVIF格式封面，当前内置FFmpeg不支持AVIF解码，已跳过音频封面内嵌"
                         );
                     } else {
-                        let guard = TempFileGuard::new(temp_path.clone());
-                        cover_path = Some(temp_path);
-                        temp_guard = Some(guard);
+                        let temp_path = self.episode_dir.join(format!(
+                            "{}.cover.tmp.{}.{ext}",
+                            self.filename,
+                            Uuid::new_v4()
+                        ));
+                        if let Err(err) = std::fs::write(&temp_path, cover_data) {
+                            tracing::warn!(
+                                "写入临时封面文件`{}`失败，将继续执行音频后处理（不含封面）: {err}",
+                                temp_path.display()
+                            );
+                        } else {
+                            let guard = TempFileGuard::new(temp_path.clone());
+                            cover_path = Some(temp_path);
+                            temp_guard = Some(guard);
+                        }
                     }
                 }
                 Err(err) => {
@@ -517,7 +579,7 @@ impl DownloadProgress {
             }
         }
 
-        Ok((cover_path, temp_guard))
+        (cover_path, temp_guard)
     }
 
     #[instrument(level = "error", skip_all)]
@@ -551,6 +613,8 @@ impl DownloadProgress {
                     .wrap_err("获取视频链接失败")?;
 
                 self.is_preview = !media_url.durl.is_empty() && media_url.dash.video.is_empty();
+                self.runtime_duration_us =
+                    resolve_stream_duration_us(media_url.timelength, Some(media_url.dash.duration));
 
                 if need_prepare_video {
                     self.video_task.prepare_normal(app, &media_url).await?;
@@ -569,6 +633,10 @@ impl DownloadProgress {
 
                 self.is_drm = media_url.is_drm;
                 self.is_preview = media_url.is_preview != 0;
+                self.runtime_duration_us = resolve_stream_duration_us(
+                    media_url.timelength,
+                    media_url.dash.as_ref().map(|d| d.duration),
+                );
                 self.check_audio_only_drm()?;
 
                 if need_prepare_video {
@@ -591,6 +659,10 @@ impl DownloadProgress {
 
                 self.is_drm = media_url.is_drm;
                 self.is_preview = media_url.is_preview != 0;
+                self.runtime_duration_us = resolve_stream_duration_us(
+                    media_url.timelength,
+                    media_url.dash.as_ref().map(|d| d.duration),
+                );
                 self.check_audio_only_drm()?;
 
                 if need_prepare_video {
@@ -730,6 +802,16 @@ impl DownloadProgress {
         }
     }
 
+    pub fn effective_audio_duration_us(&self) -> u64 {
+        if let Some(us) = self.runtime_duration_us.filter(|&us| us > 0) {
+            return us;
+        }
+        if self.is_preview {
+            return 0;
+        }
+        self.duration.saturating_mul(1_000_000)
+    }
+
     pub fn is_audio_only(&self) -> bool {
         !self.video_task.selected && self.audio_task.selected
     }
@@ -791,7 +873,12 @@ impl DownloadProgress {
     }
 
     pub fn try_skip_existing_audio_output(&mut self, file_exist_action: FileExistAction) -> bool {
-        if file_exist_action != FileExistAction::Skip || !self.audio_process_task.selected {
+        // B-3: Never skip post-processing when `audio_task` is already completed (e.g., resuming
+        // an Original/Dolby task whose `.m4a` finished downloading before tag/cover embedding).
+        if file_exist_action != FileExistAction::Skip
+            || !self.audio_process_task.selected
+            || self.audio_task.completed
+        {
             return false;
         }
         let target_ext = self.target_audio_ext();
@@ -918,27 +1005,70 @@ impl DownloadProgress {
         }
     }
 
-    pub fn resolve_output_file(&self) -> (PathBuf, String) {
-        let filename = if let Some(output_filename) = self
+    fn expected_output_filename(&self) -> eyre::Result<String> {
+        if let Some(output_filename) = self
             .audio_process_task
             .output_filename
             .as_deref()
             .filter(|name| !name.is_empty())
         {
-            output_filename.to_string()
-        } else if !self.video_task.selected && self.audio_task.selected {
+            if !is_safe_single_filename(output_filename) {
+                return Err(eyre!("输出文件名包含非法路径成分: {output_filename}"));
+            }
+            return Ok(output_filename.to_string());
+        }
+
+        let ext = if !self.video_task.selected && self.audio_task.selected {
             if self.audio_process_task.selected {
-                format!("{}.{}", self.filename, self.target_audio_ext())
+                self.target_audio_ext()
             } else if self.is_raw_flac_source() {
-                format!("{}.flac", self.filename)
+                "flac"
             } else {
-                format!("{}.m4a", self.filename)
+                "m4a"
             }
         } else {
-            format!("{}.mp4", self.filename)
+            "mp4"
         };
+        if self.filename.trim().is_empty() {
+            return Ok(String::new());
+        }
+        let candidate = format!("{}.{ext}", self.filename);
+        if !is_safe_single_filename(&candidate) {
+            return Err(eyre!("输出文件名包含非法路径成分: {candidate}"));
+        }
+        Ok(candidate)
+    }
 
-        (self.episode_dir.join(&filename), filename)
+    pub fn resolve_output_file(&self) -> eyre::Result<(PathBuf, String)> {
+        let filename = self.expected_output_filename()?;
+        Ok((self.episode_dir.join(&filename), filename))
+    }
+
+    /// Pure, filesystem-safe planning helper for `reveal_task_output` (Major #3).
+    /// Rejects path traversal and never resolves relative paths when `episode_dir` is empty.
+    pub fn plan_reveal_task_output(&self) -> eyre::Result<RevealOutputPlan> {
+        let expected_filename = self.expected_output_filename()?;
+
+        if self.episode_dir.to_string_lossy().trim().is_empty() {
+            return Ok(RevealOutputPlan::DirMissing { expected_filename });
+        }
+
+        let (output_path, expected_filename) = self.resolve_output_file()?;
+        if !expected_filename.is_empty() && output_path.is_file() {
+            return Ok(RevealOutputPlan::RevealFile {
+                path: output_path,
+                filename: expected_filename,
+            });
+        }
+
+        if self.episode_dir.is_dir() {
+            return Ok(RevealOutputPlan::OpenDir {
+                dir: self.episode_dir.clone(),
+                expected_filename,
+            });
+        }
+
+        Ok(RevealOutputPlan::DirMissing { expected_filename })
     }
 
     pub fn apply_restart_params(&mut self, params: &RestartDownloadTaskParams) {
@@ -1098,6 +1228,7 @@ fn create_normal_progresses_for_single(
             fail_reason: None,
             notices: Vec::new(),
             fav_title,
+            runtime_duration_us: None,
         };
 
         return Ok(vec![progress]);
@@ -1144,6 +1275,7 @@ fn create_normal_progresses_for_single(
             fail_reason: None,
             notices: Vec::new(),
             fav_title,
+            runtime_duration_us: None,
         };
 
         return Ok(vec![progress]);
@@ -1190,6 +1322,7 @@ fn create_normal_progresses_for_single(
             fail_reason: None,
             notices: Vec::new(),
             fav_title: fav_title.clone(),
+            runtime_duration_us: None,
         };
 
         progresses.push(progress);
@@ -1270,6 +1403,7 @@ fn create_normal_progresses_for_season(
             fail_reason: None,
             notices: Vec::new(),
             fav_title,
+            runtime_duration_us: None,
         };
 
         return Ok(vec![progress]);
@@ -1316,6 +1450,7 @@ fn create_normal_progresses_for_season(
             fail_reason: None,
             notices: Vec::new(),
             fav_title,
+            runtime_duration_us: None,
         };
 
         return Ok(vec![progress]);
@@ -1363,6 +1498,7 @@ fn create_normal_progresses_for_season(
             fail_reason: None,
             notices: Vec::new(),
             fav_title: fav_title.clone(),
+            runtime_duration_us: None,
         };
 
         progresses.push(progress);
@@ -1425,6 +1561,7 @@ pub(crate) fn create_audio_single_progress(
         fail_reason: None,
         notices: Vec::new(),
         fav_title: None,
+        runtime_duration_us: None,
     })
 }
 
@@ -1496,6 +1633,7 @@ pub(crate) fn create_audio_menu_progresses(
             fail_reason: None,
             notices: Vec::new(),
             fav_title: None,
+            runtime_duration_us: None,
         });
     }
 
@@ -1576,6 +1714,7 @@ pub(crate) fn create_audio_fav_progresses(
             fail_reason: None,
             notices: Vec::new(),
             fav_title: fav_title_opt.clone(),
+            runtime_duration_us: None,
         });
     }
 
@@ -1831,6 +1970,48 @@ impl Tasks {
     }
 }
 
+pub fn is_safe_single_filename(name: &str) -> bool {
+    if name.trim().is_empty() || name.contains('/') || name.contains('\\') {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+fn resolve_stream_duration_us(timelength_ms: i64, dash_duration_sec: Option<u64>) -> Option<u64> {
+    if let Ok(ms) = u64::try_from(timelength_ms)
+        && ms > 0
+    {
+        return Some(ms.saturating_mul(1_000));
+    }
+    dash_duration_sec
+        .filter(|&sec| sec > 0)
+        .map(|sec| sec.saturating_mul(1_000_000))
+}
+
+fn cleanup_stale_audio_temp_files(episode_dir: &Path, filename: &str) {
+    if filename.is_empty() {
+        return;
+    }
+    let tmp_prefix = format!("{filename}.tmp.");
+    let cover_tmp_prefix = format!("{filename}.cover.tmp.");
+    let Ok(entries) = std::fs::read_dir(episode_dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with(&tmp_prefix) || name.starts_with(&cover_tmp_prefix) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -1917,10 +2098,55 @@ mod tests {
         assert!(progress.notices.is_empty());
         assert_eq!(progress.fav_title, None);
         assert_eq!(
-            progress.resolve_output_file(),
+            progress.resolve_output_file().unwrap(),
             (
                 PathBuf::from("/tmp/videos/Test Collection/Test Episode.mp4"),
                 "Test Episode.mp4".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn legacy_completed_audio_only_task_json_deserializes_and_remains_completed() {
+        let legacy_audio_json = serde_json::json!({
+            "task_id": "legacy-audio-001",
+            "episode_type": "Normal",
+            "aid": 999,
+            "bvid": "BV1audio",
+            "cid": 888,
+            "duration": 120,
+            "collection_title": "Audio Col",
+            "episode_title": "Audio Ep",
+            "episode_order": 1,
+            "episode_dir": "/tmp/videos/Audio Col",
+            "filename": "Audio Ep",
+            "video_task": { "selected": false, "completed": false },
+            "audio_task": {
+                "selected": true,
+                "audio_quality": "192K",
+                "content_length": 500,
+                "completed": true
+            },
+            "video_process_task": { "merge_selected": false, "completed": false },
+            "subtitle_task": { "selected": false, "completed": false },
+            "danmaku_task": { "xml_selected": false, "ass_selected": false, "json_selected": false, "completed": false },
+            "cover_task": { "selected": false, "completed": false },
+            "nfo_task": { "selected": false, "completed": false },
+            "json_task": { "selected": false, "completed": false },
+            "completed_ts": 1_700_000_200
+        })
+        .to_string();
+
+        let progress: DownloadProgress = serde_json::from_str(&legacy_audio_json)
+            .expect("legacy audio-only task should deserialize");
+        assert!(progress.is_completed());
+        assert!(!progress.audio_process_task.selected);
+        assert!(progress.audio_process_task.is_completed());
+        assert_eq!(
+            progress.resolve_output_file().unwrap(),
+            (
+                PathBuf::from("/tmp/videos/Audio Col/Audio Ep.m4a"),
+                "Audio Ep.m4a".to_string()
             )
         );
     }
@@ -2035,7 +2261,7 @@ mod tests {
         progress.audio_process_task.output_filename = Some("song.mp3".to_string());
 
         assert_eq!(
-            progress.resolve_output_file(),
+            progress.resolve_output_file().unwrap(),
             (PathBuf::from("/tmp/out/song.mp3"), "song.mp3".to_string())
         );
 
@@ -2043,9 +2269,86 @@ mod tests {
         progress.audio_process_task.selected = false;
         progress.audio_process_task.output_filename = None;
         assert_eq!(
-            progress.resolve_output_file(),
+            progress.resolve_output_file().unwrap(),
             (PathBuf::from("/tmp/out/song.m4a"), "song.m4a".to_string())
         );
+    }
+
+    #[test]
+    fn plan_reveal_task_output_covers_all_branches_empty_dir_and_path_traversal() {
+        let dir = std::env::temp_dir().join(format!("bvd-reveal-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mp3_file = dir.join("song.mp3");
+        std::fs::write(&mp3_file, b"mp3-bytes").unwrap();
+
+        let mut progress = DownloadProgress {
+            episode_dir: dir.clone(),
+            filename: "song".to_string(),
+            ..Default::default()
+        };
+        progress.video_task.selected = false;
+        progress.audio_task.selected = true;
+        progress.audio_process_task.selected = true;
+        progress.audio_process_task.output_filename = Some("song.mp3".to_string());
+
+        // 1. File exists -> RevealFile
+        assert_eq!(
+            progress.plan_reveal_task_output().unwrap(),
+            RevealOutputPlan::RevealFile {
+                path: mp3_file.clone(),
+                filename: "song.mp3".to_string(),
+            }
+        );
+
+        // 2. File missing, dir exists -> OpenDir (MissingOpenedDir)
+        std::fs::remove_file(&mp3_file).unwrap();
+        assert_eq!(
+            progress.plan_reveal_task_output().unwrap(),
+            RevealOutputPlan::OpenDir {
+                dir: dir.clone(),
+                expected_filename: "song.mp3".to_string(),
+            }
+        );
+
+        // 3. Dir missing -> DirMissing
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            progress.plan_reveal_task_output().unwrap(),
+            RevealOutputPlan::DirMissing {
+                expected_filename: "song.mp3".to_string(),
+            }
+        );
+
+        // 4. Empty or whitespace episode_dir -> DirMissing (never resolves against process CWD)
+        progress.episode_dir = PathBuf::new();
+        assert_eq!(
+            progress.plan_reveal_task_output().unwrap(),
+            RevealOutputPlan::DirMissing {
+                expected_filename: "song.mp3".to_string(),
+            }
+        );
+        progress.episode_dir = PathBuf::from("   ");
+        assert_eq!(
+            progress.plan_reveal_task_output().unwrap(),
+            RevealOutputPlan::DirMissing {
+                expected_filename: "song.mp3".to_string(),
+            }
+        );
+
+        // 5. Path traversal attempts -> rejected with error
+        for bad in [
+            "../evil.mp3",
+            "/etc/passwd",
+            "sub/song.mp3",
+            "sub\\song.mp3",
+            "..",
+            ".",
+        ] {
+            progress.audio_process_task.output_filename = Some(bad.to_string());
+            let _ = progress
+                .plan_reveal_task_output()
+                .expect_err("unsafe output_filename must be rejected");
+        }
     }
 
     #[test]
@@ -2246,6 +2549,89 @@ mod tests {
         );
         assert!(progress.is_completed());
 
+        // B-3: When audio_task is ALREADY completed (e.g. resuming Original/Dolby after
+        // download finished but before FFmpeg tag/cover writing finished), must NOT skip!
+        let existing_m4a = dir.join("dolby_ep.m4a");
+        std::fs::write(&existing_m4a, b"raw-dolby-m4a").unwrap();
+        let mut resuming = DownloadProgress {
+            episode_dir: dir.clone(),
+            filename: "dolby_ep".to_string(),
+            ..Default::default()
+        };
+        resuming.video_task.selected = false;
+        resuming.audio_task.selected = true;
+        resuming.audio_task.audio_quality = AudioQuality::AudioDolby;
+        resuming.audio_task.completed = true;
+        resuming.audio_process_task.selected = true;
+        resuming.audio_process_task.output_format = AudioOutputFormat::Mp3;
+
+        assert!(
+            !resuming.try_skip_existing_audio_output(FileExistAction::Skip),
+            "must NOT skip audio_process_task when audio_task already completed"
+        );
+        assert!(!resuming.audio_process_task.completed);
+        assert!(!resuming.audio_process_task.skipped);
+
+        // Fresh Dolby task (audio_task NOT yet completed) with existing .m4a DOES skip
+        resuming.audio_task.completed = false;
+        assert!(resuming.try_skip_existing_audio_output(FileExistAction::Skip));
+        assert!(resuming.audio_task.skipped);
+        assert!(resuming.audio_process_task.skipped);
+        assert_eq!(
+            resuming.audio_process_task.output_filename.as_deref(),
+            Some("dolby_ep.m4a")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_duration_denominator_and_avif_detection_and_stale_temp_sweep() {
+        // M-6: is_preview uses runtime_duration_us if set, else 0 (never full video duration)
+        let mut preview = DownloadProgress {
+            duration: 600,
+            is_preview: true,
+            runtime_duration_us: None,
+            ..Default::default()
+        };
+        assert_eq!(preview.effective_audio_duration_us(), 0);
+        preview.runtime_duration_us = Some(30_000_000);
+        assert_eq!(preview.effective_audio_duration_us(), 30_000_000);
+        preview.is_preview = false;
+        preview.runtime_duration_us = None;
+        assert_eq!(preview.effective_audio_duration_us(), 600_000_000);
+
+        // M-4: AVIF detection via extension & magic bytes
+        let dir = std::env::temp_dir().join(format!("bvd-avif-sweep-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let avif_as_jpg = dir.join("cover.jpg");
+        std::fs::write(
+            &avif_as_jpg,
+            b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00avifmif1",
+        )
+        .unwrap();
+        assert!(!is_ffmpeg_supported_cover_file(&avif_as_jpg));
+
+        let real_png = dir.join("cover.png");
+        std::fs::write(&real_png, b"\x89PNG\r\n\x1a\n00000000").unwrap();
+        assert!(is_ffmpeg_supported_cover_file(&real_png));
+
+        // Minor 3: Stale temp file sweep removes only `{filename}.tmp.*` and `{filename}.cover.tmp.*`
+        let stale_tmp = dir.join("song.tmp.mp3");
+        let stale_cover = dir.join("song.cover.tmp.1234.jpg");
+        let keep_m4a = dir.join("song.m4a");
+        let keep_other = dir.join("other.tmp.mp3");
+        std::fs::write(&stale_tmp, b"x").unwrap();
+        std::fs::write(&stale_cover, b"x").unwrap();
+        std::fs::write(&keep_m4a, b"x").unwrap();
+        std::fs::write(&keep_other, b"x").unwrap();
+
+        cleanup_stale_audio_temp_files(&dir, "song");
+        assert!(!stale_tmp.exists());
+        assert!(!stale_cover.exists());
+        assert!(keep_m4a.is_file());
+        assert!(keep_other.is_file());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2417,7 +2803,7 @@ mod tests {
         assert!(progress.is_raw_flac_source());
         assert_eq!(progress.target_audio_ext(), "flac");
         assert_eq!(
-            progress.resolve_output_file(),
+            progress.resolve_output_file().unwrap(),
             (
                 PathBuf::from("/tmp/music/lossless_song.flac"),
                 "lossless_song.flac".to_string()

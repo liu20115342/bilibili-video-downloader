@@ -183,12 +183,17 @@ fn merge_progress_json(
     current_progress: &DownloadProgress,
     patch_value: serde_json::Value,
 ) -> eyre::Result<DownloadProgress> {
-    if let Some(patch_task_id) = patch_value
-        .get("task_id")
-        .and_then(serde_json::Value::as_str)
-        && patch_task_id != current_progress.task_id
-    {
-        return Err(eyre!("task_id 不可修改"));
+    let Some(patch_obj) = patch_value.as_object() else {
+        return Err(eyre!("插件返回的 DownloadProgress 必须是 JSON 对象"));
+    };
+
+    if let Some(patch_task_id_val) = patch_obj.get("task_id") {
+        let Some(patch_task_id) = patch_task_id_val.as_str() else {
+            return Err(eyre!("task_id 必须是字符串且不可修改"));
+        };
+        if patch_task_id != current_progress.task_id {
+            return Err(eyre!("task_id 不可修改"));
+        }
     }
 
     let mut host_value =
@@ -397,5 +402,80 @@ mod tests {
             progress.lyric_task.url.as_deref(),
             Some("https://i0.hdslb.com/bfs/music/15664.lrc")
         );
+    }
+
+    #[test]
+    fn merge_progress_json_rejects_non_object_patch_and_non_string_task_id() {
+        let progress = sample_audio_host_progress();
+
+        for non_obj in [
+            serde_json::Value::Null,
+            serde_json::json!(123),
+            serde_json::json!("not-an-object"),
+            serde_json::json!([]),
+            serde_json::json!(true),
+        ] {
+            let err = merge_progress_json(&progress, non_obj).unwrap_err();
+            assert!(err.to_string().contains("必须是 JSON 对象"));
+        }
+
+        for bad_task_id in [
+            serde_json::json!({ "task_id": null }),
+            serde_json::json!({ "task_id": 42 }),
+            serde_json::json!({ "task_id": true }),
+            serde_json::json!({ "task_id": ["task-audio-001"] }),
+            serde_json::json!({ "task_id": {} }),
+        ] {
+            let err = merge_progress_json(&progress, bad_task_id).unwrap_err();
+            assert!(err.to_string().contains("task_id 必须是字符串"));
+        }
+    }
+
+    #[test]
+    fn before_video_process_and_on_completed_hooks_preserve_host_audio_fields() {
+        // BeforeVideoProcess
+        let mut progress = sample_audio_host_progress();
+        let expected_audio = progress.audio_process_task.clone();
+        let expected_fail = progress.fail_reason.clone();
+        let expected_notices = progress.notices.clone();
+        let expected_fav = progress.fav_title.clone();
+
+        {
+            let mut ctx =
+                HookContext::BeforeVideoProcess(BeforeVideoProcessContext::new(&mut progress));
+            let input = ctx.to_input("0.2.1").unwrap();
+            let HookPayloadV1::BeforeVideoProcess(mut payload) = input.payload else {
+                panic!("expected BeforeVideoProcess payload");
+            };
+            payload.progress.episode_title = "BeforeVideoProcess Mutated".to_string();
+            ctx.apply_output(HookOutputV1 {
+                payload: HookPayloadV1::BeforeVideoProcess(payload),
+            })
+            .unwrap();
+        }
+        assert_eq!(progress.episode_title, "BeforeVideoProcess Mutated");
+        assert_eq!(progress.audio_process_task, expected_audio);
+        assert_eq!(progress.fail_reason, expected_fail);
+        assert_eq!(progress.notices, expected_notices);
+        assert_eq!(progress.fav_title, expected_fav);
+
+        // OnCompleted
+        {
+            let mut ctx = HookContext::OnCompleted(OnCompletedContext::new(&mut progress));
+            let input = ctx.to_input("0.2.1").unwrap();
+            let HookPayloadV1::OnCompleted(mut payload) = input.payload else {
+                panic!("expected OnCompleted payload");
+            };
+            payload.progress.collection_title = "OnCompleted Mutated".to_string();
+            ctx.apply_output(HookOutputV1 {
+                payload: HookPayloadV1::OnCompleted(payload),
+            })
+            .unwrap();
+        }
+        assert_eq!(progress.collection_title, "OnCompleted Mutated");
+        assert_eq!(progress.audio_process_task, expected_audio);
+        assert_eq!(progress.fail_reason, expected_fail);
+        assert_eq!(progress.notices, expected_notices);
+        assert_eq!(progress.fav_title, expected_fav);
     }
 }

@@ -2,19 +2,36 @@ name: "build-ffmpeg"
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - 'liu20115342/audio-v1-be-core'
+    paths:
+      - 'scripts/build-ffmpeg.sh'
+      - 'scripts/verify-ffmpeg.sh'
+      - 'scripts/install-fixture-ffmpeg.sh'
+      - '.github/workflows/build-ffmpeg.yml'
 
 permissions:
   contents: read
 
 jobs:
   build-macos-arm64:
-    name: Build macOS arm64
+    name: Build & Verify macOS arm64
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: Build minimal static LGPLv2.1+ FFmpeg (macos-arm64)
         run: ./scripts/build-ffmpeg.sh --target macos-arm64
+
+      - name: Install fixture generation tools (static ffmpeg/ffprobe)
+        run: ./scripts/install-fixture-ffmpeg.sh
+
+      - name: Verify macOS arm64 binary natively
+        run: >-
+          ./scripts/verify-ffmpeg.sh
+          src-tauri/ffmpeg/com.lanyeeee.bilibili-video-downloader-ffmpeg-aarch64-apple-darwin
+          --target macos-arm64
 
       - name: Upload macos-arm64 binary
         uses: actions/upload-artifact@v4
@@ -23,8 +40,8 @@ jobs:
           path: src-tauri/ffmpeg/com.lanyeeee.bilibili-video-downloader-ffmpeg-aarch64-apple-darwin
 
   build-macos-x64:
-    name: Build macOS x64
-    runs-on: macos-latest
+    name: Build & Verify macOS x64 (nasm)
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
@@ -34,6 +51,16 @@ jobs:
       - name: Build minimal static LGPLv2.1+ FFmpeg (macos-x64)
         run: ./scripts/build-ffmpeg.sh --target macos-x64
 
+      - name: Install fixture generation tools (static ffmpeg/ffprobe)
+        run: ./scripts/install-fixture-ffmpeg.sh
+
+      - name: Verify macOS x64 binary natively (including x86asm)
+        run: >-
+          ./scripts/verify-ffmpeg.sh
+          src-tauri/ffmpeg/com.lanyeeee.bilibili-video-downloader-ffmpeg-x86_64-apple-darwin
+          --target macos-x64
+          --require-x86asm
+
       - name: Upload macos-x64 binary
         uses: actions/upload-artifact@v4
         with:
@@ -41,18 +68,25 @@ jobs:
           path: src-tauri/ffmpeg/com.lanyeeee.bilibili-video-downloader-ffmpeg-x86_64-apple-darwin
 
   build-linux-x64:
-    name: Build Linux x64
+    name: Build & Verify Linux x64
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install build dependencies
+      - name: Install build and verification dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential nasm curl xz-utils file
+          sudo apt-get install -y build-essential nasm curl xz-utils file ffmpeg webp python3
 
       - name: Build minimal static LGPLv2.1+ FFmpeg (linux-x64)
         run: ./scripts/build-ffmpeg.sh --target linux-x64
+
+      - name: Verify Linux x64 binary natively (including x86asm)
+        run: >-
+          ./scripts/verify-ffmpeg.sh
+          src-tauri/ffmpeg/com.lanyeeee.bilibili-video-downloader-ffmpeg-x86_64-unknown-linux-gnu
+          --target linux-x64
+          --require-x86asm
 
       - name: Upload linux-x64 binary
         uses: actions/upload-artifact@v4
@@ -61,7 +95,7 @@ jobs:
           path: src-tauri/ffmpeg/com.lanyeeee.bilibili-video-downloader-ffmpeg-x86_64-unknown-linux-gnu
 
   build-windows-x64:
-    name: Build Windows x64
+    name: Build & Verify Windows x64
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -82,8 +116,26 @@ jobs:
             file
 
       - name: Build minimal static LGPLv2.1+ FFmpeg (windows-x64)
+        id: build_win
         shell: msys2 {0}
-        run: ./scripts/build-ffmpeg.sh --target windows-x64
+        run: |
+          ./scripts/build-ffmpeg.sh --target windows-x64
+          echo "objdump=$(cygpath -w "$(command -v objdump)")" >> "$GITHUB_OUTPUT"
+
+      - name: Install fixture generation tools (ffmpeg)
+        shell: pwsh
+        run: choco install ffmpeg --no-progress -y
+
+      - name: Verify Windows x64 binary natively (including x86asm)
+        shell: bash
+        env:
+          OBJDUMP: ${{ steps.build_win.outputs.objdump }}
+        run: |
+          export PATH="/c/ProgramData/chocolatey/bin:$PATH"
+          ./scripts/verify-ffmpeg.sh \
+            src-tauri/ffmpeg/com.lanyeeee.bilibili-video-downloader-ffmpeg-x86_64-pc-windows-msvc.exe \
+            --target windows-x64 \
+            --require-x86asm
 
       - name: Upload windows-x64 binary
         uses: actions/upload-artifact@v4

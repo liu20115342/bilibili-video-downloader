@@ -15,6 +15,49 @@ use crate::{
 
 const COVER_EXTENSIONS: &[&str] = &["jpg", "png", "webp", "avif", "jpeg"];
 
+/// Returns `true` if the byte slice starts with an ISO BMFF AVIF brand (`ftypavif` / `ftypavis`).
+pub fn is_avif_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    let major = &bytes[8..12];
+    if major == b"avif" || major == b"avis" {
+        return true;
+    }
+    // Also inspect compatible brands inside the ftyp box (bytes 16..min(box_size, len))
+    if bytes.len() >= 20 {
+        let box_len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        let scan_end = box_len.min(bytes.len()).min(64);
+        let mut offset = 16;
+        while offset + 4 <= scan_end {
+            let brand = &bytes[offset..offset + 4];
+            if brand == b"avif" || brand == b"avis" {
+                return true;
+            }
+            offset += 4;
+        }
+    }
+    false
+}
+
+/// Returns `true` if the cover file at `path` is supported by our minimal FFmpeg binary
+/// (PNG / JPEG / WebP). AVIF files (by extension or magic bytes) return `false`.
+pub fn is_ffmpeg_supported_cover_file(path: &Path) -> bool {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("avif"))
+    {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 64];
+    let n = std::io::Read::read(&mut file, &mut header).unwrap_or(0);
+    !is_avif_bytes(&header[..n])
+}
+
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default)]
 pub struct CoverTask {

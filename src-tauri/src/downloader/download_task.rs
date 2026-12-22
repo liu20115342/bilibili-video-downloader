@@ -392,8 +392,12 @@ impl DownloadTask {
 
             let structured_fail_reason = progress.fail_reason.clone();
             let notices = progress.notices.clone();
+            let is_drm = progress.is_drm;
             let root_detail = err.root_cause().to_string();
             self.update_progress(|p| {
+                if is_drm {
+                    p.is_drm = true;
+                }
                 if p.fail_reason.is_none() {
                     p.fail_reason = structured_fail_reason.or(Some(TaskFailReason::Other {
                         detail: root_detail,
@@ -408,6 +412,14 @@ impl DownloadTask {
 
             self.set_state(DownloadTaskState::Failed);
 
+            return;
+        }
+
+        // B-4(a): Do not transition to Completed if the task was interrupted mid-flight
+        // (e.g., cancelled/deleted/restarted during AudioProcessTask).
+        if !progress.is_completed() || *self.state_sender.borrow() != DownloadTaskState::Downloading
+        {
+            tracing::debug!("下载任务已中断或未全部完成，跳过 Completed 状态切换");
             return;
         }
 

@@ -163,7 +163,7 @@ pub mod v1 {
         pub time_offset: f64,
     }
 
-    #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     #[serde(default)]
     #[allow(clippy::struct_excessive_bools)]
     #[allow(clippy::struct_field_names)]
@@ -213,6 +213,51 @@ pub mod v1 {
         pub danmaku_config: CanvasConfigV1,
         pub file_exist_action: FileExistActionV1,
         pub auto_start_download_task: bool,
+    }
+
+    impl Default for HostConfigV1 {
+        fn default() -> Self {
+            Self {
+                download_dir: PathBuf::new(),
+                enable_file_logger: false,
+                sessdata: String::new(),
+                video_quality_priority: Vec::new(),
+                codec_type_priority: Vec::new(),
+                audio_quality_priority: Vec::new(),
+                download_video: false,
+                download_audio: false,
+                download_mode: DownloadModeV1::default(),
+                audio_output_format: AudioOutputFormatV1::default(),
+                audio_mp3_bitrate: AudioBitrateV1::default(),
+                audio_embed_metadata: true,
+                audio_embed_cover: true,
+                download_lyric: true,
+                audio_only_extra: AudioOnlyExtraConfigV1::default(),
+                auto_merge: false,
+                embed_chapter: false,
+                embed_skip: false,
+                download_xml_danmaku: false,
+                download_ass_danmaku: false,
+                download_json_danmaku: false,
+                download_subtitle: false,
+                download_cover: false,
+                download_nfo: false,
+                download_json: false,
+                dir_fmt: String::new(),
+                dir_fmt_for_part: String::new(),
+                time_fmt: String::new(),
+                proxy_mode: ProxyModeV1::default(),
+                proxy_host: String::new(),
+                proxy_port: 0,
+                task_concurrency: 0,
+                task_download_interval_sec: 0,
+                chunk_concurrency: 0,
+                chunk_download_interval_sec: 0,
+                danmaku_config: CanvasConfigV1::default(),
+                file_exist_action: FileExistActionV1::default(),
+                auto_start_download_task: false,
+            }
+        }
     }
 
     #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

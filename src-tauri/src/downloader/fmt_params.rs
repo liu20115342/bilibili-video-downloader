@@ -98,16 +98,30 @@ impl FmtParams {
             &config.dir_fmt
         };
 
+        let sentinel = pick_unused_sentinel(dir_fmt, &vars);
+        let sentinel_str = sentinel.to_string();
+        let sentinel_vars: HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| {
+                let mapped = if v.is_empty() {
+                    sentinel_str.clone()
+                } else {
+                    v.clone()
+                };
+                (k.clone(), mapped)
+            })
+            .collect();
+
         let dir_fmt_parts: Vec<&str> = dir_fmt.split('/').collect();
         let mut dir_names = Vec::new();
         for fmt in dir_fmt_parts {
-            let has_empty_placeholder = segment_has_empty_placeholder(fmt, &vars);
-            let dir_name = strfmt(fmt, &vars).wrap_err("格式化目录名失败")?;
-            let dir_name = filename_filter(&dir_name);
-            let dir_name = if has_empty_placeholder {
-                cleanup_dangling_separators(&dir_name)
+            let formatted = strfmt(fmt, &sentinel_vars).wrap_err("格式化目录名失败")?;
+            let filtered = filename_filter(&formatted);
+            let dir_name = if filtered.contains(sentinel) {
+                let cleaned = cleanup_empty_placeholder_sentinels(&filtered, sentinel);
+                filename_filter(&cleaned)
             } else {
-                dir_name
+                filtered
             };
             if !dir_name.is_empty() {
                 dir_names.push(dir_name);
@@ -126,102 +140,163 @@ impl FmtParams {
     }
 }
 
-fn segment_has_empty_placeholder(fmt: &str, vars: &HashMap<String, String>) -> bool {
-    let bytes = fmt.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'{' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-                i += 2;
-                continue;
-            }
-            if let Some(close_rel) = fmt[i + 1..].find('}') {
-                let raw_key = &fmt[i + 1..i + 1 + close_rel];
-                let key = raw_key.split(':').next().unwrap_or(raw_key);
-                if vars.get(key).is_some_and(String::is_empty) {
-                    return true;
-                }
-                i += close_rel + 2;
-                continue;
-            }
+fn pick_unused_sentinel(dir_fmt: &str, vars: &HashMap<String, String>) -> char {
+    for code in 0xE000u32..=0xF8FFu32 {
+        if let Some(ch) = char::from_u32(code)
+            && !dir_fmt.contains(ch)
+            && !vars.values().any(|v| v.contains(ch))
+        {
+            return ch;
         }
-        i += 1;
     }
-    false
+    '\u{E000}'
 }
 
-fn cleanup_dangling_separators(input: &str) -> String {
-    // 1. Remove empty bracket pairs left by empty placeholders like `[{video_quality}]`
-    let mut current = input.to_string();
+fn is_separator(ch: char) -> bool {
+    ch == '-' || ch == '_'
+}
+
+/// Remove empty brackets and separators strictly adjacent to `sentinel` (representing
+/// placeholders that resolved to `""`), leaving all legitimate punctuation (`--`, `__`,
+/// `()`, `...`, leading/trailing `-`) inside actual titles completely untouched.
+#[allow(clippy::too_many_lines)]
+fn cleanup_empty_placeholder_sentinels(input: &str, sentinel: char) -> String {
+    let mut chars: Vec<char> = input.chars().collect();
+
     loop {
-        let next = current
-            .replace("[]", "")
-            .replace("()", "")
-            .replace("【】", "")
-            .replace("（）", "");
-        if next == current {
-            break;
-        }
-        current = next;
-    }
+        let mut changed = false;
 
-    // 2. Collapse repeated whitespace into a single space
-    let mut collapsed_ws = String::with_capacity(current.len());
-    let mut prev_ws = false;
-    for ch in current.chars() {
-        if ch.is_whitespace() {
-            if !prev_ws {
-                collapsed_ws.push(' ');
-                prev_ws = true;
+        // 1. Replace bracket pairs whose interior contains at least one sentinel and only sentinels/spaces
+        let pairs = [('(', ')'), ('[', ']'), ('（', '）'), ('【', '】')];
+        'bracket: for i in 0..chars.len() {
+            if let Some(&(_, close)) = pairs.iter().find(|&&(open, _)| open == chars[i]) {
+                for j in (i + 1)..chars.len() {
+                    if chars[j] == close {
+                        let inner = &chars[i + 1..j];
+                        if inner.contains(&sentinel)
+                            && inner.iter().all(|&c| c == sentinel || c.is_whitespace())
+                        {
+                            chars.splice(i..=j, [sentinel]);
+                            changed = true;
+                            break 'bracket;
+                        }
+                        break;
+                    }
+                    if chars[j] != sentinel && !chars[j].is_whitespace() {
+                        break;
+                    }
+                }
             }
-        } else {
-            collapsed_ws.push(ch);
-            prev_ws = false;
         }
-    }
+        if changed {
+            continue;
+        }
 
-    // 3. Collapse adjacent separator characters (`-` / `_`) even when separated by spaces
-    //    e.g., `Song - - 192K` -> `Song - 192K`, `Song--` -> `Song-`, `Song__` -> `Song_`
-    let chars: Vec<char> = collapsed_ws.chars().collect();
-    let mut cleaned = String::with_capacity(collapsed_ws.len());
-    let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '-' || ch == '_' {
-            cleaned.push(ch);
-            i += 1;
-            // Skip any sequence of spaces and extra `-`/`_` separators immediately following
-            let mut j = i;
-            let mut saw_extra_sep = false;
-            while j < chars.len() {
-                if chars[j] == '-' || chars[j] == '_' {
-                    saw_extra_sep = true;
+        // 2. Collapse consecutive sentinels separated only by whitespace: `<S> <S>` -> `<S>`
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == sentinel {
+                let mut j = i + 1;
+                while j < chars.len() && chars[j].is_whitespace() {
                     j += 1;
-                } else if chars[j] == ' ' {
-                    j += 1;
-                } else {
+                }
+                if j < chars.len() && chars[j] == sentinel {
+                    chars.drain(i + 1..=j);
+                    changed = true;
                     break;
                 }
             }
-            if saw_extra_sep {
-                // Preserve a single space after the kept separator if there was trailing space before non-sep text
-                if j < chars.len() && j > 0 && chars[j - 1] == ' ' {
-                    cleaned.push(' ');
-                }
-                i = j;
-            }
-        } else {
-            cleaned.push(ch);
             i += 1;
         }
+        if changed {
+            continue;
+        }
+
+        // 3. Collapse `<sep1> <ws>* <S> <ws>* <sep2>` -> `<sep1>`
+        //    (e.g. `Song - <S> - 192K` -> `Song - 192K`, `Song-<S>-<S>` -> `Song-<S>`)
+        let mut i = 0;
+        while i < chars.len() {
+            if is_separator(chars[i]) {
+                let mut j = i + 1;
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                if j < chars.len() && chars[j] == sentinel {
+                    let mut k = j + 1;
+                    while k < chars.len() && chars[k].is_whitespace() {
+                        k += 1;
+                    }
+                    if k < chars.len() && is_separator(chars[k]) {
+                        chars.drain(i + 1..=k);
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+        if changed {
+            continue;
+        }
+
+        // 4. Strip leading `<ws>* <S> <ws>* [<sep> <ws>*]`
+        let first_non_ws = chars.iter().position(|c| !c.is_whitespace());
+        if let Some(pos) = first_non_ws
+            && chars[pos] == sentinel
+        {
+            let mut end = pos + 1;
+            while end < chars.len() && chars[end].is_whitespace() {
+                end += 1;
+            }
+            if end < chars.len() && is_separator(chars[end]) {
+                end += 1;
+                while end < chars.len() && chars[end].is_whitespace() {
+                    end += 1;
+                }
+            }
+            chars.drain(0..end);
+            continue;
+        }
+
+        // 5. Strip trailing `[<ws>* <sep>] <ws>* <S> <ws>*`
+        let last_non_ws = chars.iter().rposition(|c| !c.is_whitespace());
+        if let Some(pos) = last_non_ws
+            && chars[pos] == sentinel
+        {
+            let mut start = pos;
+            while start > 0 && chars[start - 1].is_whitespace() {
+                start -= 1;
+            }
+            if start > 0 && is_separator(chars[start - 1]) {
+                start -= 1;
+                while start > 0 && chars[start - 1].is_whitespace() {
+                    start -= 1;
+                }
+            }
+            chars.drain(start..chars.len());
+            continue;
+        }
+
+        // 6. Remove remaining interior sentinel (collapsing double space flanking it into one space)
+        if let Some(pos) = chars.iter().position(|&c| c == sentinel) {
+            let space_before = pos > 0 && chars[pos - 1].is_whitespace();
+            let space_after = pos + 1 < chars.len() && chars[pos + 1].is_whitespace();
+            if space_before && space_after {
+                let mut end = pos + 1;
+                while end < chars.len() && chars[end].is_whitespace() {
+                    end += 1;
+                }
+                chars.drain(pos..end);
+            } else {
+                chars.remove(pos);
+            }
+            continue;
+        }
+
+        break;
     }
 
-    // 4. Trim leading/trailing spaces, `-`, `_`, and trailing `.`
-    cleaned
-        .trim_matches(|c: char| c.is_whitespace() || c == '-' || c == '_')
-        .trim_end_matches('.')
-        .trim_matches(|c: char| c.is_whitespace() || c == '-' || c == '_')
-        .to_string()
+    chars.into_iter().collect()
 }
 
 #[allow(clippy::cast_possible_wrap)]
@@ -316,18 +391,31 @@ mod tests {
     }
 
     #[test]
-    fn normal_titles_with_hyphens_and_spaces_are_preserved() {
+    fn scoped_cleanup_preserves_legitimate_punctuation_inside_titles() {
         let mut config = Config::from_json_str("{}", Path::new("/tmp/app"));
         config.download_dir = PathBuf::from("/tmp/dl");
-        config.dir_fmt = "{collection_title}/{episode_title}".to_string();
 
+        // No empty placeholders: untouched
+        config.dir_fmt = "{collection_title}/{episode_title}".to_string();
         let mut params = sample_audio_only_fmt_params();
         params.episode_title = "-My - Normal_Track-".to_string();
         let (dir, name) = params.get_episode_dir_and_filename(&config).unwrap();
         assert_eq!(dir, PathBuf::from("/tmp/dl/My - Album"));
         assert_eq!(name, "-My - Normal_Track-");
 
-        // Even when another placeholder is empty, single hyphens inside title remain intact
+        // Title containing `--`, `()`, `...`, and leading/trailing `-` WITH empty placeholder adjacent
+        config.dir_fmt = "{episode_title} - {video_quality}".to_string();
+        params.episode_title = "A--B () C...D".to_string();
+        let (_, name) = params.get_episode_dir_and_filename(&config).unwrap();
+        assert_eq!(name, "A--B () C...D");
+
+        // Title with leading and trailing `-` alongside trailing `-{video_quality}`
+        config.dir_fmt = "{episode_title}-{video_quality}".to_string();
+        params.episode_title = "-Intro-".to_string();
+        let (_, name) = params.get_episode_dir_and_filename(&config).unwrap();
+        assert_eq!(name, "-Intro-");
+
+        // Title with single hyphens alongside middle empty placeholder
         params.episode_title = "My-Cool-Song".to_string();
         config.dir_fmt = "{episode_title} - {video_quality} - {audio_quality}".to_string();
         let (_, name) = params.get_episode_dir_and_filename(&config).unwrap();
