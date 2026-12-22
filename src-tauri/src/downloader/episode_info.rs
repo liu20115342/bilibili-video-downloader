@@ -1,4 +1,4 @@
-use eyre::{OptionExt, WrapErr};
+use eyre::{OptionExt, WrapErr, eyre};
 use tauri::AppHandle;
 use tracing::instrument;
 
@@ -6,9 +6,13 @@ use crate::{
     downloader::{download_progress::DownloadProgress, episode_type::EpisodeType},
     extensions::AppHandleExt,
     types::{
-        bangumi_info::BangumiInfo, cheese_info::CheeseInfo,
-        get_bangumi_info_params::GetBangumiInfoParams, get_cheese_info_params::GetCheeseInfoParams,
-        get_normal_info_params::GetNormalInfoParams, normal_info::NormalInfo,
+        audio_info::{AudioSingleSearchResult, AudioSongInfo},
+        bangumi_info::BangumiInfo,
+        cheese_info::CheeseInfo,
+        get_bangumi_info_params::GetBangumiInfoParams,
+        get_cheese_info_params::GetCheeseInfoParams,
+        get_normal_info_params::GetNormalInfoParams,
+        normal_info::NormalInfo,
     },
 };
 
@@ -17,6 +21,7 @@ pub enum EpisodeInfo {
     Normal(NormalInfo),
     Bangumi(BangumiInfo, i64),
     Cheese(CheeseInfo, i64),
+    Audio(AudioSongInfo),
 }
 
 pub trait GetOrInitEpisodeInfo {
@@ -39,7 +44,12 @@ impl GetOrInitEpisodeInfo for Option<EpisodeInfo> {
         }
 
         let bili_client = app.get_bili_client();
-        let (aid, ep_id, episode_type) = (progress.aid, progress.ep_id, progress.episode_type);
+        let (aid, ep_id, song_id, episode_type) = (
+            progress.aid,
+            progress.ep_id,
+            progress.song_id,
+            progress.episode_type,
+        );
 
         let new_info = match episode_type {
             EpisodeType::Normal => {
@@ -64,6 +74,24 @@ impl GetOrInitEpisodeInfo for Option<EpisodeInfo> {
                     .await
                     .wrap_err("获取课程信息失败")?;
                 EpisodeInfo::Cheese(info, ep_id)
+            }
+            EpisodeType::Audio => {
+                let song_id = song_id.ok_or_eyre("song_id为None")?;
+                let result = bili_client
+                    .get_audio_song_info(song_id)
+                    .await
+                    .wrap_err("获取音频信息失败")?;
+                let song = match result {
+                    AudioSingleSearchResult::Available { song } => song,
+                    AudioSingleSearchResult::Offlined {
+                        song: Some(song), ..
+                    } => song,
+                    AudioSingleSearchResult::Offlined { song: None, .. }
+                    | AudioSingleSearchResult::NotFound { .. } => {
+                        return Err(eyre!("音频 au{song_id} 不存在或已下架"));
+                    }
+                };
+                EpisodeInfo::Audio(song)
             }
         };
 

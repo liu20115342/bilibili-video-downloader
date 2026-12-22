@@ -7,7 +7,10 @@ use tracing::instrument;
 
 use crate::{
     config::Config,
-    types::{audio_quality::AudioQuality, codec_type::CodecType, video_quality::VideoQuality},
+    types::{
+        audio_quality::AudioQuality, audio_zone_quality::AudioZoneQuality, codec_type::CodecType,
+        video_quality::VideoQuality,
+    },
     utils::filename_filter,
 };
 
@@ -34,6 +37,12 @@ pub struct FmtParams {
     pub video_quality: VideoQuality,
     pub codec_type: CodecType,
     pub audio_quality: AudioQuality,
+    #[serde(default)]
+    pub song_id: Option<i64>,
+    #[serde(default)]
+    pub audio_singer: Option<String>,
+    #[serde(default)]
+    pub audio_zone_quality: Option<AudioZoneQuality>,
 }
 
 impl FmtParams {
@@ -50,7 +59,7 @@ impl FmtParams {
         // 格式化时间字段
         format_time_fields(json_map, &config.time_fmt);
 
-        let vars: HashMap<String, String> = json_map
+        let mut vars: HashMap<String, String> = json_map
             .into_iter()
             .map(|(k, v)| {
                 let key = k.clone();
@@ -58,7 +67,10 @@ impl FmtParams {
                     Value::String(s) => {
                         if matches!(
                             key.as_str(),
-                            "video_quality" | "codec_type" | "audio_quality"
+                            "video_quality"
+                                | "codec_type"
+                                | "audio_quality"
+                                | "audio_zone_quality"
                         ) && s == "Unknown"
                         {
                             String::new()
@@ -73,6 +85,12 @@ impl FmtParams {
                 (key, value)
             })
             .collect();
+
+        if self.episode_type == EpisodeType::Audio
+            && let Some(zone_q) = self.audio_zone_quality
+        {
+            vars.insert("audio_quality".to_string(), zone_q.as_fmt_str().to_string());
+        }
 
         let dir_fmt = if self.part_title.is_some() {
             &config.dir_fmt_for_part
@@ -256,6 +274,9 @@ mod tests {
             video_quality: VideoQuality::Unknown,
             codec_type: CodecType::Unknown,
             audio_quality: AudioQuality::Audio192K,
+            song_id: None,
+            audio_singer: None,
+            audio_zone_quality: None,
         }
     }
 
@@ -323,5 +344,19 @@ mod tests {
         params.audio_quality = AudioQuality::Unknown;
         let (_, name) = params.get_episode_dir_and_filename(&config).unwrap();
         assert_eq!(name, "Song");
+    }
+
+    #[test]
+    fn audio_zone_fmt_params_renders_audio_zone_quality() {
+        let mut config = Config::from_json_str("{}", Path::new("/tmp/app"));
+        config.download_dir = PathBuf::from("/tmp/dl");
+        config.dir_fmt = "{collection_title}/{episode_title} - {audio_quality}".to_string();
+
+        let mut params = sample_audio_only_fmt_params();
+        params.episode_type = EpisodeType::Audio;
+        params.audio_quality = AudioQuality::Unknown;
+        params.audio_zone_quality = Some(AudioZoneQuality::AudioLossless);
+        let (_, name) = params.get_episode_dir_and_filename(&config).unwrap();
+        assert_eq!(name, "Song - Lossless");
     }
 }

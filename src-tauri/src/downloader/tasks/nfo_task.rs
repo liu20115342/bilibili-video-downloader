@@ -61,6 +61,13 @@ impl NfoTask {
                 self.process_cheese(download_task, progress, info, ep_id)
                     .await?;
             }
+            EpisodeInfo::Audio(_) => {
+                tracing::debug!("音频区任务不支持NFO刮削，已跳过");
+                download_task.update_progress(|p| {
+                    p.nfo_task.skipped = true;
+                    p.nfo_task.completed = true;
+                });
+            }
         }
 
         Ok(())

@@ -1,9 +1,10 @@
 pub use bilibili_video_downloader_plugin_api::SDK_API_VERSION_V1 as SDK_API_VERSION;
 pub use bilibili_video_downloader_plugin_api::v1::{
     AfterPreparePayloadV1, AudioBitrateV1, AudioOnlyExtraConfigV1, AudioOutputFormatV1,
-    BeforeVideoProcessPayloadV1, CanvasConfigV1, DownloadModeV1, DownloadProgressV1,
-    FileExistActionV1, HookInputV1, HookOutputV1, HookPayloadV1, HookPointV1, HostApiV1,
-    HostConfigV1, OnCompletedPayloadV1, PluginDescriptorV1, PluginFailurePolicy, ProxyModeV1,
+    AudioZoneQualityV1, BeforeVideoProcessPayloadV1, CanvasConfigV1, DownloadModeV1,
+    DownloadProgressV1, EpisodeTypeV1, FileExistActionV1, HookInputV1, HookOutputV1, HookPayloadV1,
+    HookPointV1, HostApiV1, HostConfigV1, LyricTaskV1, OnCompletedPayloadV1, PluginDescriptorV1,
+    PluginFailurePolicy, ProxyModeV1,
 };
 pub use eyre;
 pub use parking_lot;

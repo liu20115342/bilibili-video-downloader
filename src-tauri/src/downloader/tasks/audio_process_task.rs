@@ -21,7 +21,7 @@ use crate::{
     config::{AudioBitrate, AudioOutputFormat},
     downloader::{
         download_progress::DownloadProgress, download_task::DownloadTask,
-        download_task_state::DownloadTaskState,
+        download_task_state::DownloadTaskState, episode_type::EpisodeType,
     },
     events::DownloadEvent,
     types::{audio_quality::AudioQuality, task_fail_reason::TaskFailReason},
@@ -91,7 +91,6 @@ pub struct FfmpegAudioJob {
     pub input_path: PathBuf,
     pub tmp_output_path: PathBuf,
     pub final_output_path: PathBuf,
-    pub ext: &'static str,
     pub args: Vec<OsString>,
     pub duration_us: u64,
 }
@@ -132,9 +131,15 @@ impl AudioProcessTask {
         self.actual_output_format.unwrap_or(self.output_format)
     }
 
-    pub fn needs_ffmpeg(&self, audio_quality: AudioQuality) -> bool {
+    pub fn needs_ffmpeg(&self, audio_quality: AudioQuality, is_raw_flac_source: bool) -> bool {
         let effective = self.effective_output_format(audio_quality);
-        effective != AudioOutputFormat::Original || self.embed_metadata || self.embed_cover
+        if is_raw_flac_source {
+            let is_already_target_container =
+                matches!(effective, AudioOutputFormat::Original | AudioOutputFormat::Flac);
+            !is_already_target_container || self.embed_metadata || self.embed_cover
+        } else {
+            effective != AudioOutputFormat::Original || self.embed_metadata || self.embed_cover
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -150,9 +155,11 @@ impl AudioProcessTask {
         }
 
         let audio_quality = progress.audio_task.audio_quality;
+        let is_raw_flac_source = progress.is_raw_flac_source();
         let effective_format = self.effective_output_format(audio_quality);
-        let ext = format_extension(effective_format);
-        let input_filename = format!("{}.m4a", progress.filename);
+        let ext = format_extension_for_source(effective_format, is_raw_flac_source);
+        let input_ext = if is_raw_flac_source { "flac" } else { "m4a" };
+        let input_filename = format!("{}.{input_ext}", progress.filename);
         let input_path = progress.episode_dir.join(&input_filename);
 
         if !input_path.is_file() {
@@ -166,13 +173,13 @@ impl AudioProcessTask {
         let final_filename = format!("{}.{ext}", progress.filename);
         let final_output_path = progress.episode_dir.join(&final_filename);
 
-        // No-op fast path: Original format with neither metadata nor cover embedding
-        if !self.needs_ffmpeg(audio_quality) {
-            progress.audio_process_task.actual_output_format = Some(AudioOutputFormat::Original);
+        // No-op fast path: container already matches target and neither metadata nor cover embedding requested
+        if !self.needs_ffmpeg(audio_quality, is_raw_flac_source) {
+            progress.audio_process_task.actual_output_format = Some(effective_format);
             progress.audio_process_task.output_filename = Some(final_filename.clone());
             progress.audio_process_task.completed = true;
             download_task.update_progress(|p| {
-                p.audio_process_task.actual_output_format = Some(AudioOutputFormat::Original);
+                p.audio_process_task.actual_output_format = Some(effective_format);
                 p.audio_process_task.output_filename = Some(final_filename);
                 p.audio_process_task.completed = true;
             });
@@ -198,6 +205,7 @@ impl AudioProcessTask {
             effective_format,
             self.mp3_bitrate,
             audio_quality,
+            is_raw_flac_source,
             metadata.as_ref(),
         );
 
@@ -207,7 +215,6 @@ impl AudioProcessTask {
             input_path,
             tmp_output_path,
             final_output_path,
-            ext,
             args,
             duration_us,
         };
@@ -340,9 +347,18 @@ impl AudioProcessTask {
     }
 }
 
-pub fn format_extension(format: AudioOutputFormat) -> &'static str {
+pub fn format_extension_for_source(
+    format: AudioOutputFormat,
+    is_raw_flac_source: bool,
+) -> &'static str {
     match format {
-        AudioOutputFormat::Original => "m4a",
+        AudioOutputFormat::Original => {
+            if is_raw_flac_source {
+                "flac"
+            } else {
+                "m4a"
+            }
+        }
         AudioOutputFormat::Mp3 => "mp3",
         AudioOutputFormat::Flac => "flac",
     }
@@ -374,11 +390,21 @@ pub fn extract_audio_metadata(progress: &DownloadProgress) -> AudioMetadataTags 
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let trimmed_singer = progress
+        .audio_singer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     let title = trimmed_part
         .or((!trimmed_episode.is_empty()).then_some(trimmed_episode))
         .map(str::to_string);
-    let artist = trimmed_up.map(str::to_string);
+    let artist = if progress.episode_type == EpisodeType::Audio {
+        trimmed_singer.or(trimmed_up)
+    } else {
+        trimmed_up
+    }
+    .map(str::to_string);
     let album = trimmed_fav
         .or((!trimmed_collection.is_empty()).then_some(trimmed_collection))
         .or_else(|| {
@@ -403,6 +429,7 @@ pub fn extract_audio_metadata(progress: &DownloadProgress) -> AudioMetadataTags 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_ffmpeg_audio_args(
     input_path: &Path,
     cover_path: Option<&Path>,
@@ -410,6 +437,7 @@ pub fn build_ffmpeg_audio_args(
     effective_format: AudioOutputFormat,
     mp3_bitrate: AudioBitrate,
     audio_quality: AudioQuality,
+    is_raw_flac_source: bool,
     metadata: Option<&AudioMetadataTags>,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
@@ -457,6 +485,21 @@ pub fn build_ffmpeg_audio_args(
             push_str(&mut args, "-f");
             push_str(&mut args, "mp3");
         }
+        AudioOutputFormat::Original if is_raw_flac_source => {
+            push_str(&mut args, "-c:a");
+            push_str(&mut args, "copy");
+            if cover_path.is_some() {
+                push_str(&mut args, "-c:v");
+                push_str(&mut args, "mjpeg");
+                push_str(&mut args, "-pix_fmt");
+                push_str(&mut args, "yuvj420p");
+                push_str(&mut args, "-disposition:v:0");
+                push_str(&mut args, "attached_pic");
+            }
+            push_metadata_args(&mut args, metadata);
+            push_str(&mut args, "-f");
+            push_str(&mut args, "flac");
+        }
         AudioOutputFormat::Original => {
             push_str(&mut args, "-c:a");
             push_str(&mut args, "copy");
@@ -475,7 +518,7 @@ pub fn build_ffmpeg_audio_args(
             push_str(&mut args, "mp4");
         }
         AudioOutputFormat::Flac => {
-            if audio_quality == AudioQuality::AudioHiRes {
+            if audio_quality == AudioQuality::AudioHiRes || is_raw_flac_source {
                 push_str(&mut args, "-c:a");
                 push_str(&mut args, "copy");
             } else {
@@ -700,8 +743,7 @@ where
     })?;
     tmp_guard.disarm();
 
-    if job.ext != "m4a"
-        && job.input_path != job.final_output_path
+    if job.input_path != job.final_output_path
         && let Err(err) = std::fs::remove_file(&job.input_path)
     {
         tracing::warn!("删除中间音频文件`{}`失败: {err}", job.input_path.display());
@@ -766,6 +808,32 @@ mod tests {
         assert_eq!(tags.artist.as_deref(), Some("UP Master"));
         assert_eq!(tags.album.as_deref(), Some("Fav Playlist"));
         assert_eq!(tags.track.as_deref(), Some("5"));
+
+        // Video tasks keep artist = up_name even if audio_singer is populated
+        progress.audio_singer = Some("Ignored Singer".to_string());
+        assert_eq!(
+            extract_audio_metadata(&progress).artist.as_deref(),
+            Some("UP Master")
+        );
+
+        // Audio zone tasks use audio_singer when non-empty, falling back to up_name
+        progress.episode_type = EpisodeType::Audio;
+        progress.audio_singer = Some("茶理理".to_string());
+        assert_eq!(
+            extract_audio_metadata(&progress).artist.as_deref(),
+            Some("茶理理")
+        );
+        progress.audio_singer = Some("   ".to_string());
+        assert_eq!(
+            extract_audio_metadata(&progress).artist.as_deref(),
+            Some("UP Master")
+        );
+        progress.audio_singer = None;
+        assert_eq!(
+            extract_audio_metadata(&progress).artist.as_deref(),
+            Some("UP Master")
+        );
+        progress.episode_type = EpisodeType::Normal;
 
         // Without fav_title, falls back to collection_title
         progress.fav_title = None;
@@ -1017,6 +1085,7 @@ mod tests {
                 AudioOutputFormat::Mp3,
                 AudioBitrate::K320,
                 AudioQuality::Audio192K,
+                false,
                 Some(&tags),
             );
 
@@ -1025,7 +1094,6 @@ mod tests {
                 input_path: input_m4a.clone(),
                 tmp_output_path: tmp_mp3.clone(),
                 final_output_path: final_mp3.clone(),
-                ext: "mp3",
                 args,
                 duration_us: 1_000_000,
             };
@@ -1068,6 +1136,7 @@ mod tests {
                 AudioOutputFormat::Original,
                 AudioBitrate::K320,
                 AudioQuality::AudioHiRes,
+                false,
                 Some(&tags),
             );
             let hires_job = FfmpegAudioJob {
@@ -1075,7 +1144,6 @@ mod tests {
                 input_path: hires_m4a.clone(),
                 tmp_output_path: hires_tmp.clone(),
                 final_output_path: hires_m4a.clone(),
-                ext: "m4a",
                 args: hires_args,
                 duration_us: 1_000_000,
             };
@@ -1105,6 +1173,7 @@ mod tests {
                 AudioOutputFormat::Original,
                 AudioBitrate::K320,
                 AudioQuality::AudioDolby,
+                false,
                 Some(&tags),
             );
             let dolby_job = FfmpegAudioJob {
@@ -1112,7 +1181,6 @@ mod tests {
                 input_path: dolby_m4a.clone(),
                 tmp_output_path: dolby_tmp.clone(),
                 final_output_path: dolby_m4a.clone(),
-                ext: "m4a",
                 args: dolby_args,
                 duration_us: 1_000_000,
             };
@@ -1148,6 +1216,7 @@ mod tests {
                 AudioOutputFormat::Flac,
                 AudioBitrate::K320,
                 AudioQuality::AudioHiRes,
+                false,
                 Some(&tags),
             );
             assert!(hires_args.iter().any(|a| a == "copy"));
@@ -1156,7 +1225,6 @@ mod tests {
                 input_path: hires_m4a.clone(),
                 tmp_output_path: hires_tmp.clone(),
                 final_output_path: hires_flac.clone(),
-                ext: "flac",
                 args: hires_args,
                 duration_us: 1_000_000,
             };
@@ -1184,6 +1252,7 @@ mod tests {
                 AudioOutputFormat::Flac,
                 AudioBitrate::K320,
                 AudioQuality::Audio192K,
+                false,
                 Some(&tags),
             );
             assert!(aac_args.iter().any(|a| a == "s16"));
@@ -1192,7 +1261,6 @@ mod tests {
                 input_path: aac_m4a.clone(),
                 tmp_output_path: aac_tmp.clone(),
                 final_output_path: aac_flac.clone(),
-                ext: "flac",
                 args: aac_args,
                 duration_us: 1_000_000,
             };
@@ -1222,6 +1290,7 @@ mod tests {
                 AudioOutputFormat::Mp3,
                 AudioBitrate::K320,
                 AudioQuality::Audio192K,
+                false,
                 None,
             );
             let job = FfmpegAudioJob {
@@ -1229,7 +1298,6 @@ mod tests {
                 input_path: corrupt_m4a.clone(),
                 tmp_output_path: tmp_mp3.clone(),
                 final_output_path: final_mp3.clone(),
-                ext: "mp3",
                 args,
                 duration_us: 1_000_000,
             };
@@ -1266,6 +1334,7 @@ mod tests {
                 AudioOutputFormat::Mp3,
                 AudioBitrate::K320,
                 AudioQuality::Audio192K,
+                false,
                 None,
             );
             let job = FfmpegAudioJob {
@@ -1273,7 +1342,6 @@ mod tests {
                 input_path: input_m4a.clone(),
                 tmp_output_path: tmp_mp3.clone(),
                 final_output_path: final_mp3.clone(),
-                ext: "mp3",
                 args,
                 duration_us: 1_000_000,
             };
@@ -1292,6 +1360,102 @@ mod tests {
                 "temp file MUST be deleted on interruption"
             );
             assert!(!final_mp3.exists());
+        }
+
+        #[tokio::test]
+        async fn real_ffmpeg_raw_flac_source_to_flac_copy_and_mp3_320k_with_cover_and_tags() {
+            let dir = TempDirGuard::new("raw-flac");
+            let wav = dir.path().join("src.wav");
+            let src_m4a = dir.path().join("src_hires.m4a");
+            let raw_flac = dir.path().join("lossless.flac");
+            let cover_png = dir.path().join("cover.png");
+            write_test_wav(&wav, 44100, 16, 1);
+            make_m4a_with_afconvert(&wav, &src_m4a, "flac");
+            write_test_png(&cover_png);
+
+            // Create a genuine raw .flac file (magic bytes "fLaC") using sidecar ffmpeg
+            let status = StdCommand::new(sidecar_ffmpeg_path())
+                .args(["-y", "-loglevel", "error", "-i"])
+                .arg(&src_m4a)
+                .args(["-c:a", "copy", "-f", "flac"])
+                .arg(&raw_flac)
+                .status()
+                .expect("create raw flac");
+            assert!(status.success(), "sidecar ffmpeg failed to emit raw flac");
+            let raw_len = std::fs::metadata(&raw_flac).unwrap().len();
+            assert!(utils::is_flac_complete(&raw_flac, raw_len).unwrap());
+            assert!(!utils::is_mp4_complete(&raw_flac).unwrap());
+
+            let tags = sample_tags();
+
+            // 1. Raw .flac + Original format with cover + tags -> -c:a copy -f flac (in-place replace)
+            let tmp_flac = dir.path().join("lossless.tmp.flac");
+            let args_orig = build_ffmpeg_audio_args(
+                &raw_flac,
+                Some(&cover_png),
+                &tmp_flac,
+                AudioOutputFormat::Original,
+                AudioBitrate::K320,
+                AudioQuality::Unknown,
+                true,
+                Some(&tags),
+            );
+            assert!(args_orig.iter().any(|a| a == "copy"));
+            assert!(args_orig.iter().any(|a| a == "flac"));
+            assert!(!args_orig.iter().any(|a| a == "mp4"));
+
+            let job_orig = FfmpegAudioJob {
+                ffmpeg_program: sidecar_ffmpeg_path(),
+                input_path: raw_flac.clone(),
+                tmp_output_path: tmp_flac.clone(),
+                final_output_path: raw_flac.clone(),
+                args: args_orig,
+                duration_us: 1_000_000,
+            };
+            let (_tx1, mut rx1) = watch::channel(false);
+            let outcome = run_ffmpeg_audio_job(&job_orig, |_| {}, &mut rx1)
+                .await
+                .expect("raw .flac Original remux with cover+tags should succeed");
+            assert_eq!(outcome, FfmpegJobOutcome::Completed);
+            assert!(raw_flac.is_file(), "in-place .flac must remain on disk");
+            assert!(!tmp_flac.exists());
+            let new_flac_len = std::fs::metadata(&raw_flac).unwrap().len();
+            assert!(utils::is_flac_complete(&raw_flac, new_flac_len).unwrap());
+
+            // 2. Raw .flac -> MP3 320k with cover + tags (deletes intermediate .flac)
+            let tmp_mp3 = dir.path().join("lossless.tmp.mp3");
+            let final_mp3 = dir.path().join("lossless.mp3");
+            let args_mp3 = build_ffmpeg_audio_args(
+                &raw_flac,
+                Some(&cover_png),
+                &tmp_mp3,
+                AudioOutputFormat::Mp3,
+                AudioBitrate::K320,
+                AudioQuality::Unknown,
+                true,
+                Some(&tags),
+            );
+            let job_mp3 = FfmpegAudioJob {
+                ffmpeg_program: sidecar_ffmpeg_path(),
+                input_path: raw_flac.clone(),
+                tmp_output_path: tmp_mp3.clone(),
+                final_output_path: final_mp3.clone(),
+                args: args_mp3,
+                duration_us: 1_000_000,
+            };
+            let (_tx2, mut rx2) = watch::channel(false);
+            let outcome = run_ffmpeg_audio_job(&job_mp3, |_| {}, &mut rx2)
+                .await
+                .expect("raw .flac -> MP3 320k with cover+tags should succeed");
+            assert_eq!(outcome, FfmpegJobOutcome::Completed);
+            assert!(final_mp3.is_file());
+            assert!(!tmp_mp3.exists());
+            assert!(
+                !raw_flac.exists(),
+                "intermediate raw .flac should be deleted after successful MP3 transcode"
+            );
+            let mp3_bytes = std::fs::read(&final_mp3).unwrap();
+            assert_eq!(&mp3_bytes[0..5], b"ID3\x03\x00");
         }
     }
 }

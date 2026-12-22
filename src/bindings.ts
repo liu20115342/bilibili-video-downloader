@@ -106,8 +106,35 @@ export const commands = {
       else return { status: 'error', error: e as any }
     }
   },
+  async getAudioSongInfo(sid: number): Promise<Result<AudioSingleSearchResult, CommandError>> {
+    try {
+      return { status: 'ok', data: await TAURI_INVOKE('get_audio_song_info', { sid }) }
+    } catch (e) {
+      if (e instanceof Error) throw e
+      else return { status: 'error', error: e as any }
+    }
+  },
+  async getAudioMenuInfo(amId: number): Promise<Result<AudioMenuSearchResult, CommandError>> {
+    try {
+      return { status: 'ok', data: await TAURI_INVOKE('get_audio_menu_info', { amId }) }
+    } catch (e) {
+      if (e instanceof Error) throw e
+      else return { status: 'error', error: e as any }
+    }
+  },
+  async parseSearchInput(input: string, searchType: SearchInputType): Promise<Result<SearchParams, CommandError>> {
+    try {
+      return { status: 'ok', data: await TAURI_INVOKE('parse_search_input', { input, searchType }) }
+    } catch (e) {
+      if (e instanceof Error) throw e
+      else return { status: 'error', error: e as any }
+    }
+  },
   async createDownloadTasks(params: CreateDownloadTaskParams): Promise<void> {
     await TAURI_INVOKE('create_download_tasks', { params })
+  },
+  async createAudioDownloadTasks(params: CreateAudioDownloadTaskParams): Promise<void> {
+    await TAURI_INVOKE('create_audio_download_tasks', { params })
   },
   async pauseDownloadTasks(taskIds: string[]): Promise<void> {
     await TAURI_INVOKE('pause_download_tasks', { taskIds })
@@ -272,6 +299,35 @@ export type AreaInBangumi = { id: number; name: string }
 export type AreaInBangumiFollow = { id: number; name: string }
 export type ArgueInfo = { argue_msg: string; argue_type: number; argue_link: string }
 export type AudioBitrate = 'K128' | 'K192' | 'K320'
+export type AudioMenuInfo = {
+  am_id: number
+  title: string
+  uname: string
+  uid: number
+  face: string
+  cover: string
+  intro: string
+  ctime: number
+  song_num: number
+  play_num: number
+  collect_num: number
+  comment_num: number
+  share_num: number
+  is_off: boolean
+  web_url: string
+}
+export type AudioMenuSearchResult =
+  | { status: 'Available'; menu_info: AudioMenuInfo; songs: AudioSongInfo[] }
+  | { status: 'PersonalPlaylist'; am_id: number; title: string; author: string; web_url: string }
+  | { status: 'Offlined'; am_id: number; title: string; web_url: string }
+  | { status: 'NotFound'; am_id: number }
+export type AudioMenuSongItem = {
+  song: AudioSongInfo
+  /**
+   * 1-based track order in the playlist
+   */
+  track_order: number
+}
 export type AudioOnlyExtraConfig = {
   download_xml_danmaku: boolean
   download_ass_danmaku: boolean
@@ -294,6 +350,51 @@ export type AudioProcessTask = {
   completed: boolean
 }
 export type AudioQuality = 'Unknown' | '64K' | '132K' | '192K' | 'Dolby' | 'HiRes'
+export type AudioSingleSearchResult =
+  | { status: 'Available'; song: AudioSongInfo }
+  | { status: 'Offlined'; sid: number; song: AudioSongInfo | null }
+  | { status: 'NotFound'; sid: number }
+export type AudioSongInfo = {
+  sid: number
+  title: string
+  author: string
+  uname: string
+  uid: number
+  up_avatar: string
+  cover: string
+  intro: string
+  duration: number
+  pub_ts: number
+  lyric_url: string | null
+  has_lyric: boolean
+  aid: number | null
+  bvid: string | null
+  cid: number | null
+  is_off: boolean
+  is_del: boolean
+  is_cacheable: boolean
+  is_pay: boolean
+  is_preview_only: boolean
+  status: number
+  limit: number
+  limitdesc: string
+  qualities: AudioSongQuality[]
+  play_count: number
+  collect_count: number
+  reply_count: number
+  coin_num: number
+  share_count: number
+}
+export type AudioSongQuality = {
+  type: number
+  quality: AudioZoneQuality
+  desc: string
+  size: number
+  bps: string
+  tag: string
+  require: number
+  requiredesc: string
+}
 export type AudioTask = {
   selected: boolean
   url: string
@@ -303,6 +404,7 @@ export type AudioTask = {
   completed: boolean
   skipped: boolean
 }
+export type AudioZoneQuality = 'Unknown' | '128K' | '192K' | '320K' | 'Lossless'
 export type Author = { mid: number; name: string; face: string }
 export type AvailableMediaFormats = {
   video_qualities_and_codec_types: VideoQualityAndCodecType[]
@@ -499,6 +601,7 @@ export type Config = {
   audio_mp3_bitrate: AudioBitrate
   audio_embed_metadata: boolean
   audio_embed_cover: boolean
+  download_lyric: boolean
   audio_only_extra: AudioOnlyExtraConfig
   auto_merge: boolean
   embed_chapter: boolean
@@ -529,12 +632,17 @@ export type ContentAttr = { text: string; bg_color: string; bg_color_night: stri
 export type ContentList = { bold: boolean; content: string; number: string }
 export type Cooperation = { link: string }
 export type CoverTask = { selected: boolean; url: string; completed: boolean }
+export type CreateAudioDownloadTaskParams =
+  | { Single: { song: AudioSongInfo; audio_zone_quality?: AudioZoneQuality | null } }
+  | { Menu: { menu_info: AudioMenuInfo; songs: AudioMenuSongItem[]; audio_zone_quality?: AudioZoneQuality | null } }
+  | { Fav: { fav_title: string; medias: MediaInFav[]; audio_zone_quality?: AudioZoneQuality | null } }
 export type CreateBangumiDownloadTaskParams = { ep_ids: number[]; info: BangumiInfo }
 export type CreateCheeseDownloadTaskParams = { ep_ids: number[]; info: CheeseInfo }
 export type CreateDownloadTaskParams =
   | { Normal: CreateNormalDownloadTaskParams }
   | { Bangumi: CreateBangumiDownloadTaskParams }
   | { Cheese: CreateCheeseDownloadTaskParams }
+  | { Audio: CreateAudioDownloadTaskParams }
 export type CreateNormalDownloadTaskParams = {
   info: NormalInfo
   aid_cid_pairs: [number, number | null][]
@@ -590,6 +698,10 @@ export type DownloadProgress = {
   cover_task: CoverTask
   nfo_task: NfoTask
   json_task: JsonTask
+  lyric_task: LyricTask
+  song_id: number | null
+  audio_singer: string | null
+  audio_zone_quality: AudioZoneQuality | null
   create_ts: number
   completed_ts: number | null
   is_drm: boolean
@@ -767,7 +879,7 @@ export type EpInUserVideo = {
 }
 export type EpPage = { next: boolean; num: number; size: number; total: number }
 export type EpTag = { part_preview_tag: string; pay_tag: string; preview_tag: string }
-export type EpisodeType = 'Normal' | 'Bangumi' | 'Cheese'
+export type EpisodeType = 'Normal' | 'Bangumi' | 'Cheese' | 'Audio'
 export type Faq = { content: string; link: string; title: string }
 export type Faq1 = { items: Faq1Item[]; title: string }
 export type Faq1Item = { answer: string; question: string }
@@ -792,6 +904,8 @@ export type Folder = {
   fav_state: number
   media_count: number
 }
+export type GetAudioMenuInfoParams = { am_id: number }
+export type GetAudioSingleInfoParams = { sid: number }
 export type GetAvailableMediaFormatsParams =
   | { Normal: GetNormalAvailableMediaFormatsParams }
   | { Bangumi: GetBangumiAvailableMediaFormatsParams }
@@ -912,6 +1026,13 @@ export type LogMetadata = {
 export type LogSpan = {
   [key in string]: null | boolean | number | string | JsonValue[] | { [key in string]: JsonValue }
 } & { name: string }
+export type LyricTask = {
+  selected: boolean
+  url: string | null
+  no_lyric: boolean
+  skipped: boolean
+  completed: boolean
+}
 export type MediaChunk = { start: number; end: number; completed: boolean }
 export type MediaInFav = {
   id: number
@@ -1234,10 +1355,12 @@ export type RestartDownloadTaskParams = {
   codec_type: CodecType
   audio_quality: AudioQuality
   download_mode?: DownloadMode | null
+  audio_zone_quality?: AudioZoneQuality | null
   audio_output_format?: AudioOutputFormat | null
   audio_mp3_bitrate?: AudioBitrate | null
   audio_embed_metadata?: boolean | null
   audio_embed_cover?: boolean | null
+  download_lyric?: boolean | null
 }
 export type RevealTaskOutputResult =
   | { status: 'Revealed'; filename: string }
@@ -1322,18 +1445,32 @@ export type RightsInWatchLater = {
   arc_pay: number
   pay_free_watch: number
 }
+export type SearchInputType =
+  | 'Auto'
+  | 'Normal'
+  | 'Bangumi'
+  | 'Cheese'
+  | 'UserVideo'
+  | 'Fav'
+  | 'AudioSingle'
+  | 'AudioMenu'
 export type SearchParams =
   | { Normal: GetNormalInfoParams }
   | { Bangumi: GetBangumiInfoParams }
   | { Cheese: GetCheeseInfoParams }
   | { UserVideo: GetUserVideoInfoParams }
   | { Fav: GetFavInfoParams }
+  | { AudioSingle: GetAudioSingleInfoParams }
+  | { AudioMenu: GetAudioMenuInfoParams }
+  | { Auto: string }
 export type SearchResult =
   | { Normal: NormalSearchResult }
   | { Bangumi: BangumiSearchResult }
   | { Cheese: CheeseSearchResult }
   | { UserVideo: UserVideoSearchResult }
   | { Fav: FavSearchResult }
+  | { AudioSingle: AudioSingleSearchResult }
+  | { AudioMenu: AudioMenuSearchResult }
 export type Season = {
   badge: string
   badge_info: BadgeInfoInBangumi
@@ -1509,11 +1646,14 @@ export type SubtitleTask = { selected: boolean; completed: boolean }
 export type TaskFailReason =
   | { type: 'NoAudioTrack' }
   | { type: 'DrmProtected' }
+  | { type: 'AudioOfflined'; song_id: number }
+  | { type: 'AudioUnplayable' }
   | { type: 'TranscodeFailed'; detail: string; retained_filename: string | null }
   | { type: 'Other'; detail: string }
 export type TaskNotice =
   | { type: 'DolbyKeptOriginal' }
   | { type: 'QualityFallback'; requested: AudioQuality; actual: AudioQuality }
+  | { type: 'VipQualityFallback'; requested: AudioZoneQuality; actual: AudioZoneQuality }
 export type Ugc = { first_cid: number }
 export type UgcSeason = {
   id: number

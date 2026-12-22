@@ -309,6 +309,58 @@ impl AudioTask {
         AudioPrepareOutcome::Prepared { requested, actual }
     }
 
+    pub async fn prepare_audio_zone(
+        &mut self,
+        app: &AppHandle,
+        cdns: Vec<String>,
+    ) -> eyre::Result<()> {
+        let bili_client = app.get_bili_client();
+        let url_with_content_length = bili_client.get_url_with_content_length(cdns).await;
+        self.prepare_audio_zone_from_probed(&url_with_content_length)
+    }
+
+    pub(crate) fn prepare_audio_zone_from_probed(
+        &mut self,
+        url_with_content_length: &[(String, u64)],
+    ) -> eyre::Result<()> {
+        let valid: Vec<&(String, u64)> = url_with_content_length
+            .iter()
+            .filter(|(_, len)| *len > 0)
+            .collect();
+        if valid.is_empty() {
+            return Err(eyre!("探测音频流大小失败，所有CDN地址均不可用"));
+        }
+
+        let (url, content_length) = valid
+            .iter()
+            .find(|(url, _)| url.starts_with("https://upos-"))
+            .copied()
+            .unwrap_or(valid[0])
+            .clone();
+
+        self.url = url;
+        if self.content_length != content_length {
+            let chunk_count = content_length.div_ceil(CHUNK_SIZE);
+
+            #[allow(clippy::cast_possible_truncation)]
+            let mut chunks = Vec::with_capacity(chunk_count as usize);
+            for i in 0..chunk_count {
+                let start = i * CHUNK_SIZE;
+                let end = std::cmp::min(start + CHUNK_SIZE, content_length) - 1;
+                chunks.push(MediaChunk {
+                    start,
+                    end,
+                    completed: false,
+                });
+            }
+
+            self.content_length = content_length;
+            self.chunks = chunks;
+        }
+
+        Ok(())
+    }
+
     pub fn mark_uncompleted(&mut self) {
         self.completed = false;
         self.chunks.iter_mut().for_each(|chunk| {
@@ -330,12 +382,14 @@ impl AudioTask {
     ) -> eyre::Result<()> {
         let (episode_dir, filename) = (&progress.episode_dir, &progress.filename);
         let audio_task = progress.audio_task.clone();
+        let is_raw_flac = progress.is_raw_flac_source();
+        let raw_ext = if is_raw_flac { "flac" } else { "m4a" };
 
-        let m4a_path = episode_dir.join(format!("{filename}.m4a"));
+        let raw_audio_path = episode_dir.join(format!("{filename}.{raw_ext}"));
         let file_exist_action = download_task.app.get_config().read().file_exist_action;
         if !progress.audio_process_task.selected
             && file_exist_action == FileExistAction::Skip
-            && m4a_path.exists()
+            && raw_audio_path.exists()
         {
             tracing::debug!("音频文件已存在，跳过下载");
             download_task.update_progress(|p| {
@@ -346,7 +400,7 @@ impl AudioTask {
         }
 
         let temp_file_path = episode_dir.join(format!(
-            "{filename}.m4a.com.lanyeeee.bilibili-video-downloader"
+            "{filename}.{raw_ext}.com.lanyeeee.bilibili-video-downloader"
         ));
 
         let should_reuse_temp_file = temp_file_path
@@ -425,10 +479,17 @@ impl AudioTask {
             ));
         }
 
-        let is_audio_file_complete = utils::is_mp4_complete(&temp_file_path).wrap_err(format!(
-            "检查音频文件`{}`是否完整失败",
-            temp_file_path.display()
-        ))?;
+        let is_audio_file_complete = if is_raw_flac {
+            utils::is_flac_complete(&temp_file_path, audio_task.content_length).wrap_err(format!(
+                "检查FLAC音频文件`{}`是否完整失败",
+                temp_file_path.display()
+            ))?
+        } else {
+            utils::is_mp4_complete(&temp_file_path).wrap_err(format!(
+                "检查音频文件`{}`是否完整失败",
+                temp_file_path.display()
+            ))?
+        };
 
         if !is_audio_file_complete {
             download_task.update_progress(|p| p.audio_task.mark_uncompleted());
@@ -439,14 +500,16 @@ impl AudioTask {
         }
 
         // 重命名临时文件
-        if m4a_path.exists() {
-            std::fs::remove_file(&m4a_path)
-                .wrap_err(format!("删除已存在的音频文件`{}`失败", m4a_path.display()))?;
+        if raw_audio_path.exists() {
+            std::fs::remove_file(&raw_audio_path).wrap_err(format!(
+                "删除已存在的音频文件`{}`失败",
+                raw_audio_path.display()
+            ))?;
         }
-        std::fs::rename(&temp_file_path, &m4a_path).wrap_err(format!(
+        std::fs::rename(&temp_file_path, &raw_audio_path).wrap_err(format!(
             "将临时文件`{}`重命名为`{}`失败",
             temp_file_path.display(),
-            m4a_path.display()
+            raw_audio_path.display()
         ))?;
 
         download_task.update_progress(|p| p.audio_task.completed = true);
@@ -489,4 +552,43 @@ fn select_media_by_priority(
     });
 
     media.cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_audio_zone_from_probed_uses_probed_length_and_prefers_upos() {
+        let mut task = AudioTask {
+            selected: true,
+            ..Default::default()
+        };
+
+        let probed = vec![
+            ("https://mcdn.example.com/audio.m4a".to_string(), 5_000_000),
+            (
+                "https://upos-sz-mirrorcos.bilivideo.com/ugaxcode/test-320k.m4a".to_string(),
+                5_000_000,
+            ),
+        ];
+        task.prepare_audio_zone_from_probed(&probed).unwrap();
+        assert_eq!(
+            task.url,
+            "https://upos-sz-mirrorcos.bilivideo.com/ugaxcode/test-320k.m4a"
+        );
+        assert_eq!(task.content_length, 5_000_000);
+        assert_eq!(task.chunks.len(), 3); // ceil(5MB / 2MB) = 3 chunks
+        assert_eq!(task.chunks[0].start, 0);
+        assert_eq!(task.chunks[2].end, 4_999_999);
+
+        // Rejects empty / zero-length probed results
+        let mut empty_task = AudioTask::default();
+        assert!(empty_task.prepare_audio_zone_from_probed(&[]).is_err());
+        assert!(
+            empty_task
+                .prepare_audio_zone_from_probed(&[("https://upos.example/a.m4a".to_string(), 0)])
+                .is_err()
+        );
+    }
 }

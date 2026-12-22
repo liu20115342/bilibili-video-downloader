@@ -28,6 +28,7 @@ pub struct Config {
     pub audio_mp3_bitrate: AudioBitrate,
     pub audio_embed_metadata: bool,
     pub audio_embed_cover: bool,
+    pub download_lyric: bool,
     pub audio_only_extra: AudioOnlyExtraConfig,
     pub auto_merge: bool,
     pub embed_chapter: bool,
@@ -188,6 +189,7 @@ impl Config {
             audio_mp3_bitrate: AudioBitrate::K320,
             audio_embed_metadata: true,
             audio_embed_cover: true,
+            download_lyric: true,
             audio_only_extra: AudioOnlyExtraConfig::default(),
             auto_merge: true,
             embed_chapter: true,
@@ -341,6 +343,7 @@ mod tests {
         assert_eq!(config.audio_mp3_bitrate, AudioBitrate::K320);
         assert!(config.audio_embed_metadata);
         assert!(config.audio_embed_cover);
+        assert!(config.download_lyric);
         assert_eq!(config.audio_only_extra, AudioOnlyExtraConfig::default());
         assert!(!config.audio_only_extra.download_xml_danmaku);
         assert!(!config.audio_only_extra.download_ass_danmaku);
@@ -364,7 +367,12 @@ mod tests {
         assert_eq!(config.audio_mp3_bitrate, AudioBitrate::K320);
         assert!(config.audio_embed_metadata);
         assert!(config.audio_embed_cover);
+        assert!(config.download_lyric);
         assert_eq!(config.audio_only_extra, AudioOnlyExtraConfig::default());
+
+        // Also verify direct serde_json deserialization without download_lyric defaults to true
+        let direct: Config = serde_json::from_str("{}").expect("empty json should use Config::default");
+        assert!(direct.download_lyric);
     }
 
     #[test]
@@ -387,7 +395,12 @@ mod tests {
         assert_eq!(config.audio_mp3_bitrate, AudioBitrate::K320);
         assert!(config.audio_embed_metadata);
         assert!(config.audio_embed_cover);
+        assert!(config.download_lyric);
         assert_eq!(config.audio_only_extra, AudioOnlyExtraConfig::default());
+
+        // Also verify direct serde_json deserialization without download_lyric defaults to true
+        let direct: Config = serde_json::from_str("{}").expect("empty json should use Config::default");
+        assert!(direct.download_lyric);
     }
 
     #[test]

@@ -17,11 +17,12 @@ mod protobuf {
 }
 
 use commands::{
-    add_plugin, create_download_tasks, delete_download_tasks, generate_qrcode,
-    get_available_media_formats, get_bangumi_follow_info, get_bangumi_info, get_config,
-    get_fav_folders, get_fav_info, get_history_info, get_logs_dir_size, get_normal_info,
-    get_plugin_infos, get_qrcode_status, get_skip_segments, get_user_info, get_user_video_info,
-    get_watch_later_info, pause_download_tasks, restart_download_task, restart_download_tasks,
+    add_plugin, create_audio_download_tasks, create_download_tasks, delete_download_tasks,
+    generate_qrcode, get_audio_menu_info, get_audio_song_info, get_available_media_formats,
+    get_bangumi_follow_info, get_bangumi_info, get_config, get_fav_folders, get_fav_info,
+    get_history_info, get_logs_dir_size, get_normal_info, get_plugin_infos, get_qrcode_status,
+    get_skip_segments, get_user_info, get_user_video_info, get_watch_later_info,
+    parse_search_input, pause_download_tasks, restart_download_task, restart_download_tasks,
     restore_download_tasks, resume_download_tasks, reveal_task_output, save_config, search,
     set_plugin_enabled, set_plugin_priority, show_path_in_file_manager, uninstall_plugin,
 };
@@ -60,7 +61,11 @@ fn create_specta_builder() -> tauri_specta::Builder<Wry> {
             get_watch_later_info,
             get_bangumi_follow_info,
             get_history_info,
+            get_audio_song_info,
+            get_audio_menu_info,
+            parse_search_input,
             create_download_tasks,
+            create_audio_download_tasks,
             pause_download_tasks,
             resume_download_tasks,
             delete_download_tasks,

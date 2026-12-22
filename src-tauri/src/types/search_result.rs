@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 
 use super::{
+    audio_info::{AudioMenuSearchResult, AudioSingleSearchResult},
     bangumi_info::{self, BangumiInfo},
     cheese_info::{self, CheeseInfo},
     fav_info::FavInfo,
@@ -17,6 +18,8 @@ pub enum SearchResult {
     Cheese(CheeseSearchResult),
     UserVideo(UserVideoSearchResult),
     Fav(FavSearchResult),
+    AudioSingle(AudioSingleSearchResult),
+    AudioMenu(AudioMenuSearchResult),
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize, Type)]

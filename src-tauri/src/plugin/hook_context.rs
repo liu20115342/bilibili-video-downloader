@@ -5,7 +5,7 @@ use bilibili_video_downloader_plugin_api::v1::{
 use eyre::{WrapErr, eyre};
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::downloader::download_progress::DownloadProgress;
+use crate::downloader::{download_progress::DownloadProgress, episode_type::EpisodeType};
 
 pub struct BeforeVideoProcessContext<'a> {
     progress: &'a mut DownloadProgress,
@@ -86,6 +86,15 @@ pub enum HookContext<'a> {
 }
 
 impl HookContext<'_> {
+    pub fn is_audio_zone(&self) -> bool {
+        let episode_type = match self {
+            HookContext::BeforeVideoProcess(ctx) => ctx.progress.episode_type,
+            HookContext::AfterPrepare(ctx) => ctx.progress.episode_type,
+            HookContext::OnCompleted(ctx) => ctx.progress.episode_type,
+        };
+        episode_type == EpisodeType::Audio
+    }
+
     pub fn hook_point(&self) -> HookPointV1 {
         match self {
             HookContext::BeforeVideoProcess(_) => HookPointV1::BeforeVideoProcess,
@@ -332,5 +341,61 @@ mod tests {
 
         let err = merge_progress_json(&progress, bad_patch).unwrap_err();
         assert!(err.to_string().contains("task_id 不可修改"));
+    }
+
+    #[test]
+    fn audio_zone_hook_roundtrip_preserves_lyric_and_audio_zone_fields() {
+        use crate::{
+            downloader::tasks::lyric_task::LyricTask,
+            types::audio_zone_quality::AudioZoneQuality,
+        };
+
+        let mut progress = sample_audio_host_progress();
+        progress.episode_type = EpisodeType::Audio;
+        progress.song_id = Some(15664);
+        progress.audio_singer = Some("茶理理".to_string());
+        progress.audio_zone_quality = Some(AudioZoneQuality::AudioLossless);
+        progress.lyric_task = LyricTask {
+            selected: true,
+            url: Some("https://i0.hdslb.com/bfs/music/15664.lrc".to_string()),
+            no_lyric: false,
+            skipped: false,
+            completed: false,
+        };
+
+        let mut context = HookContext::AfterPrepare(AfterPrepareContext::new(&mut progress));
+        assert!(context.is_audio_zone());
+        let input = context
+            .to_input("0.2.1")
+            .expect("Audio zone progress should convert to V1 input");
+
+        let HookPayloadV1::AfterPrepare(mut payload) = input.payload else {
+            panic!("expected AfterPrepare payload");
+        };
+        assert_eq!(
+            payload.progress.episode_type,
+            bilibili_video_downloader_plugin_api::v1::EpisodeTypeV1::Audio
+        );
+        payload.progress.filename = "custom_audio_name".to_string();
+
+        context
+            .apply_output(HookOutputV1 {
+                payload: HookPayloadV1::AfterPrepare(payload),
+            })
+            .expect("apply_output should succeed for Audio zone task");
+
+        assert_eq!(progress.filename, "custom_audio_name");
+        assert_eq!(progress.episode_type, EpisodeType::Audio);
+        assert_eq!(progress.song_id, Some(15664));
+        assert_eq!(progress.audio_singer.as_deref(), Some("茶理理"));
+        assert_eq!(
+            progress.audio_zone_quality,
+            Some(AudioZoneQuality::AudioLossless)
+        );
+        assert!(progress.lyric_task.selected);
+        assert_eq!(
+            progress.lyric_task.url.as_deref(),
+            Some("https://i0.hdslb.com/bfs/music/15664.lrc")
+        );
     }
 }

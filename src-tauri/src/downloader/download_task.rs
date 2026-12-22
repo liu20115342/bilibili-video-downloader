@@ -36,7 +36,7 @@ impl DownloadTask {
     #[allow(clippy::too_many_lines)]
     #[instrument(level = "error", skip_all)]
     pub fn from_params(app: &AppHandle, params: &CreateDownloadTaskParams) -> Vec<Arc<Self>> {
-        use CreateDownloadTaskParams::{Bangumi, Cheese, Normal};
+        use CreateDownloadTaskParams::{Audio, Bangumi, Cheese, Normal};
 
         let mut progresses = Vec::new();
         match params {
@@ -118,6 +118,84 @@ impl DownloadTask {
                     };
 
                     progresses.push(progress);
+                }
+            }
+            Audio(params) => {
+                use crate::types::create_download_task_params::CreateAudioDownloadTaskParams::{
+                    Fav, Menu, Single,
+                };
+                match params {
+                    Single {
+                        song,
+                        audio_zone_quality,
+                    } => {
+                        let span = tracing::error_span!(
+                            "from_params_audio_single",
+                            song_id = song.sid,
+                            title = song.title,
+                            author = song.author,
+                        );
+                        let _enter = span.enter();
+                        match DownloadProgress::from_audio_single(app, song, *audio_zone_quality) {
+                            Ok(progress) => progresses.push(progress),
+                            Err(err) => {
+                                let err_title = "创建音频单曲的下载进度失败";
+                                let message = err.to_message();
+                                tracing::error!(err_title, message);
+                            }
+                        }
+                    }
+                    Menu {
+                        menu_info,
+                        songs,
+                        audio_zone_quality,
+                    } => {
+                        let span = tracing::error_span!(
+                            "from_params_audio_menu",
+                            am_id = menu_info.am_id,
+                            title = menu_info.title,
+                            song_count = songs.len(),
+                        );
+                        let _enter = span.enter();
+                        match DownloadProgress::from_audio_menu(
+                            app,
+                            menu_info,
+                            songs,
+                            *audio_zone_quality,
+                        ) {
+                            Ok(menu_progresses) => progresses.extend(menu_progresses),
+                            Err(err) => {
+                                let err_title = "创建音频歌单的下载进度失败";
+                                let message = err.to_message();
+                                tracing::error!(err_title, message);
+                            }
+                        }
+                    }
+                    Fav {
+                        fav_title,
+                        medias,
+                        audio_zone_quality,
+                    } => {
+                        let span = tracing::error_span!(
+                            "from_params_audio_fav",
+                            fav_title = fav_title,
+                            media_count = medias.len(),
+                        );
+                        let _enter = span.enter();
+                        match DownloadProgress::from_audio_fav(
+                            app,
+                            fav_title,
+                            medias,
+                            *audio_zone_quality,
+                        ) {
+                            Ok(fav_progresses) => progresses.extend(fav_progresses),
+                            Err(err) => {
+                                let err_title = "创建收藏夹音频的下载进度失败";
+                                let message = err.to_message();
+                                tracing::error!(err_title, message);
+                            }
+                        }
+                    }
                 }
             }
         }

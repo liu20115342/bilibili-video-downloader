@@ -22,6 +22,11 @@ use crate::{
     extensions::{AppHandleExt, EyreReportToMessage},
     protobuf::DmSegMobileReply,
     types::{
+        audio_info::{
+            AudioMenuSearchResult, AudioSingleSearchResult, AudioSongQuality, AudioStreamUrl,
+            RawAudioMenuResponse, RawAudioSong, disambiguate_audio_menu_7201009,
+        },
+        audio_zone_quality::AudioZoneQuality,
         bangumi_follow_info::BangumiFollowInfo, bangumi_info::BangumiInfo,
         bangumi_media_url::BangumiMediaUrl, bangumi_media_url_v2::BangumiMediaUrlV2,
         cheese_info::CheeseInfo, cheese_media_url::CheeseMediaUrl, fav_folders::FavFolders,
@@ -1095,6 +1100,288 @@ impl BiliClient {
         Ok(skip_segments)
     }
 
+    #[instrument(level = "error", skip_all, fields(sid = sid))]
+    pub async fn get_audio_song_info(&self, sid: i64) -> eyre::Result<AudioSingleSearchResult> {
+        let playing_url = "https://api.bilibili.com/audio/music-service-c/songs/playing";
+        let params = json!({"song_id": sid});
+        let request = self
+            .api_client
+            .read()
+            .get(playing_url)
+            .query(&params)
+            .header("cookie", self.get_cookie());
+
+        let primary_result = async {
+            let http_resp = request.send().await?;
+            let status = http_resp.status();
+            let body = http_resp.text().await?;
+            if status != StatusCode::OK {
+                return Err(eyre!("预料之外的状态码({status}): {body}"));
+            }
+            let bili_resp: BiliResp = serde_json::from_str(&body)
+                .wrap_err(format!("将body解析为BiliResp失败: {body}"))?;
+            Ok(bili_resp)
+        }
+        .await;
+
+        let bili_resp = match primary_result {
+            Ok(resp) => resp,
+            Err(primary_err) => {
+                tracing::warn!(
+                    "调用 songs/playing 获取音频信息失败，尝试回退 web/song/info: {primary_err:#}"
+                );
+                return self.get_audio_song_web_info(sid).await;
+            }
+        };
+
+        if matches!(bili_resp.code, 4511001 | 7201006) {
+            return Ok(AudioSingleSearchResult::Offlined { sid, song: None });
+        }
+
+        if bili_resp.code != 0 {
+            tracing::warn!(
+                "songs/playing 返回非0状态码({:?})，尝试回退 web/song/info",
+                bili_resp.code
+            );
+            return self.get_audio_song_web_info(sid).await;
+        }
+
+        let Some(data) = bili_resp.data.filter(|v| !v.is_null()) else {
+            return Ok(AudioSingleSearchResult::NotFound { sid });
+        };
+
+        let raw: RawAudioSong = serde_json::from_value(data.clone())
+            .wrap_err(format!("将data解析为RawAudioSong失败: {data}"))?;
+        let mut song = raw.into_song_info();
+        if song.sid == 0 {
+            song.sid = sid;
+        }
+
+        if song.is_off || song.is_del {
+            return Ok(AudioSingleSearchResult::Offlined {
+                sid: song.sid,
+                song: Some(song),
+            });
+        }
+
+        Ok(AudioSingleSearchResult::Available { song })
+    }
+
+    #[instrument(level = "error", skip_all, fields(sid = sid))]
+    pub async fn get_audio_song_web_info(
+        &self,
+        sid: i64,
+    ) -> eyre::Result<AudioSingleSearchResult> {
+        let params = json!({"sid": sid});
+        let request = self
+            .api_client
+            .read()
+            .get("https://api.bilibili.com/audio/music-service-c/web/song/info")
+            .query(&params)
+            .header("cookie", self.get_cookie());
+        let http_resp = request.send().await?;
+        let status = http_resp.status();
+        let body = http_resp.text().await?;
+        if status != StatusCode::OK {
+            return Err(eyre!("预料之外的状态码({status}): {body}"));
+        }
+
+        let bili_resp: BiliResp =
+            serde_json::from_str(&body).wrap_err(format!("将body解析为BiliResp失败: {body}"))?;
+
+        if matches!(bili_resp.code, 4511001 | 7201006) {
+            return Ok(AudioSingleSearchResult::Offlined { sid, song: None });
+        }
+        if bili_resp.code != 0 {
+            return Err(eyre!("预料之外的code: {bili_resp:?}"));
+        }
+
+        let Some(data) = bili_resp.data.filter(|v| !v.is_null()) else {
+            return Ok(AudioSingleSearchResult::NotFound { sid });
+        };
+
+        let raw: RawAudioSong = serde_json::from_value(data.clone())
+            .wrap_err(format!("将data解析为RawAudioSong失败: {data}"))?;
+        let mut song = raw.into_song_info();
+        if song.sid == 0 {
+            song.sid = sid;
+        }
+
+        if song.is_off || song.is_del {
+            return Ok(AudioSingleSearchResult::Offlined {
+                sid: song.sid,
+                song: Some(song),
+            });
+        }
+
+        Ok(AudioSingleSearchResult::Available { song })
+    }
+
+    #[instrument(level = "error", skip_all, fields(song_id = song_id, quality = ?quality))]
+    pub async fn get_audio_stream_url(
+        &self,
+        song_id: i64,
+        quality: AudioZoneQuality,
+    ) -> Result<AudioStreamUrl, AudioStreamError> {
+        let quality_param = if quality == AudioZoneQuality::Unknown {
+            AudioZoneQuality::AudioLossless.api_code()
+        } else {
+            quality.api_code()
+        };
+
+        let params = json!({
+            "songid": song_id,
+            "quality": quality_param,
+            "privilege": 2,
+            "mid": 0,
+            "platform": "pc",
+        });
+
+        let request = self
+            .api_client
+            .read()
+            .get("https://api.bilibili.com/audio/music-service-c/url")
+            .query(&params)
+            .header("cookie", self.get_cookie());
+        let http_resp = request
+            .send()
+            .await
+            .map_err(|err| AudioStreamError::Other(eyre!(err)))?;
+        let status = http_resp.status();
+        let body = http_resp
+            .text()
+            .await
+            .map_err(|err| AudioStreamError::Other(eyre!(err)))?;
+        if status != StatusCode::OK {
+            return Err(AudioStreamError::Other(eyre!(
+                "预料之外的状态码({status}): {body}"
+            )));
+        }
+
+        let bili_resp: BiliResp = serde_json::from_str(&body)
+            .wrap_err(format!("将body解析为BiliResp失败: {body}"))
+            .map_err(AudioStreamError::Other)?;
+
+        if matches!(bili_resp.code, 4511001 | 7201006) {
+            return Err(AudioStreamError::Offlined(song_id));
+        }
+        if bili_resp.code != 0 {
+            return Err(AudioStreamError::Other(eyre!(
+                "预料之外的code: {bili_resp:?}"
+            )));
+        }
+
+        let Some(data) = bili_resp.data.filter(|v| !v.is_null()) else {
+            return Err(AudioStreamError::Unplayable);
+        };
+
+        let mut stream_url: AudioStreamUrl = serde_json::from_value(data.clone())
+            .wrap_err(format!("将data解析为AudioStreamUrl失败: {data}"))
+            .map_err(AudioStreamError::Other)?;
+        stream_url.qualities = stream_url
+            .qualities
+            .into_iter()
+            .map(AudioSongQuality::normalize)
+            .collect();
+
+        if stream_url.is_unplayable() {
+            return Err(AudioStreamError::Unplayable);
+        }
+
+        Ok(stream_url)
+    }
+
+    #[instrument(level = "error", skip_all, fields(am_id = am_id))]
+    pub async fn get_audio_menu_info(&self, am_id: i64) -> eyre::Result<AudioMenuSearchResult> {
+        let menu_url = format!("https://api.bilibili.com/audio/music-service-c/menus/{am_id}");
+        let request = self
+            .api_client
+            .read()
+            .get(&menu_url)
+            .header("cookie", self.get_cookie());
+        let http_resp = request.send().await?;
+        let status = http_resp.status();
+        let body = http_resp.text().await?;
+        if status != StatusCode::OK {
+            return Err(eyre!("预料之外的状态码({status}): {body}"));
+        }
+
+        let bili_resp: BiliResp =
+            serde_json::from_str(&body).wrap_err(format!("将body解析为BiliResp失败: {body}"))?;
+
+        if bili_resp.code == 7201009 {
+            return self.disambiguate_menu_7201009(am_id).await;
+        }
+        if bili_resp.code != 0 {
+            return Err(eyre!("预料之外的code: {bili_resp:?}"));
+        }
+
+        let Some(data) = bili_resp.data.filter(|v| !v.is_null()) else {
+            return Ok(AudioMenuSearchResult::NotFound { am_id });
+        };
+
+        let raw: RawAudioMenuResponse = serde_json::from_value(data.clone())
+            .wrap_err(format!("将data解析为RawAudioMenuResponse失败: {data}"))?;
+
+        let Some(raw_menu) = raw.menu else {
+            return Ok(AudioMenuSearchResult::NotFound { am_id });
+        };
+
+        let menu_info = raw_menu.into_menu_info(am_id);
+        if menu_info.is_off {
+            return Ok(AudioMenuSearchResult::Offlined {
+                am_id: menu_info.am_id,
+                title: menu_info.title,
+                web_url: menu_info.web_url,
+            });
+        }
+
+        let songs = raw
+            .songs_list
+            .into_iter()
+            .map(RawAudioSong::into_song_info)
+            .collect();
+
+        Ok(AudioMenuSearchResult::Available { menu_info, songs })
+    }
+
+    #[instrument(level = "error", skip_all, fields(am_id = am_id))]
+    async fn disambiguate_menu_7201009(&self, am_id: i64) -> eyre::Result<AudioMenuSearchResult> {
+        let params = json!({"sid": am_id});
+        let request = self
+            .api_client
+            .read()
+            .get("https://www.bilibili.com/audio/music-service-c/web/menu/info")
+            .query(&params)
+            .header("cookie", self.get_cookie());
+        let http_resp = request.send().await?;
+        let status = http_resp.status();
+        let body = http_resp.text().await?;
+        if status != StatusCode::OK {
+            return Err(eyre!("预料之外的状态码({status}): {body}"));
+        }
+
+        let bili_resp: BiliResp =
+            serde_json::from_str(&body).wrap_err(format!("将body解析为BiliResp失败: {body}"))?;
+        if bili_resp.code != 0 {
+            return Ok(AudioMenuSearchResult::NotFound { am_id });
+        }
+
+        disambiguate_audio_menu_7201009(am_id, bili_resp.data.as_ref())
+    }
+
+    #[instrument(level = "error", skip_all, fields(url = url))]
+    pub async fn get_audio_lyric(&self, url: &str) -> eyre::Result<String> {
+        let request = self.api_client.read().get(url);
+        let http_resp = request.send().await?;
+        let status = http_resp.status();
+        let body = http_resp.text().await?;
+        if status != StatusCode::OK {
+            return Err(eyre!("预料之外的状态码({status}): {body}"));
+        }
+        Ok(body)
+    }
+
     pub fn get_cookie(&self) -> String {
         let sessdata = self.app.get_config().read().sessdata.clone();
         format!("SESSDATA={}", sessdata.trim_end_matches(';'))
@@ -1185,6 +1472,13 @@ impl ClientBuilderExt for reqwest::ClientBuilder {
             }
         }
     }
+}
+
+#[derive(Debug)]
+pub enum AudioStreamError {
+    Offlined(i64),
+    Unplayable,
+    Other(eyre::Report),
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]

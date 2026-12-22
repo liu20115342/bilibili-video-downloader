@@ -1,4 +1,6 @@
+pub mod audio_info;
 pub mod audio_quality;
+pub mod audio_zone_quality;
 pub mod available_media_formats;
 pub mod bangumi_follow_info;
 pub mod bangumi_info;

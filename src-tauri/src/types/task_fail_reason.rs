@@ -6,6 +6,10 @@ use specta::Type;
 pub enum TaskFailReason {
     NoAudioTrack,
     DrmProtected,
+    AudioOfflined {
+        song_id: i64,
+    },
+    AudioUnplayable,
     TranscodeFailed {
         detail: String,
         retained_filename: Option<String>,

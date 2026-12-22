@@ -3,7 +3,10 @@ use specta::Type;
 
 use crate::{
     config::{AudioBitrate, AudioOutputFormat, DownloadMode},
-    types::{audio_quality::AudioQuality, codec_type::CodecType, video_quality::VideoQuality},
+    types::{
+        audio_quality::AudioQuality, audio_zone_quality::AudioZoneQuality, codec_type::CodecType,
+        video_quality::VideoQuality,
+    },
 };
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
@@ -34,6 +37,9 @@ pub struct RestartDownloadTaskParams {
     pub download_mode: Option<DownloadMode>,
     #[serde(default)]
     #[specta(optional)]
+    pub audio_zone_quality: Option<AudioZoneQuality>,
+    #[serde(default)]
+    #[specta(optional)]
     pub audio_output_format: Option<AudioOutputFormat>,
     #[serde(default)]
     #[specta(optional)]
@@ -44,4 +50,7 @@ pub struct RestartDownloadTaskParams {
     #[serde(default)]
     #[specta(optional)]
     pub audio_embed_cover: Option<bool>,
+    #[serde(default)]
+    #[specta(optional)]
+    pub download_lyric: Option<bool>,
 }

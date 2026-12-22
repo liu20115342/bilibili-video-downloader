@@ -15,10 +15,11 @@ use crate::{
     extensions::AppHandleExt,
     logger,
     types::{
+        audio_info::{AudioMenuSearchResult, AudioSingleSearchResult},
         available_media_formats::AvailableMediaFormats,
         bangumi_follow_info::BangumiFollowInfo,
         bangumi_info::{BangumiInfo, EpInBangumi},
-        create_download_task_params::CreateDownloadTaskParams,
+        create_download_task_params::{CreateAudioDownloadTaskParams, CreateDownloadTaskParams},
         fav_folders::FavFolders,
         fav_info::FavInfo,
         get_available_media_formats_params::GetAvailableMediaFormatsParams,
@@ -37,7 +38,7 @@ use crate::{
         qrcode_status::QrcodeStatus,
         restart_download_task_params::RestartDownloadTaskParams,
         reveal_task_output_result::RevealTaskOutputResult,
-        search_params::SearchParams,
+        search_params::{SearchInputType, SearchParams, parse_search_input as parse_search_input_inner},
         search_result::{
             BangumiSearchResult, CheeseSearchResult, FavSearchResult, NormalSearchResult,
             SearchResult, UserVideoSearchResult,
@@ -267,6 +268,57 @@ pub fn create_download_tasks(app: AppHandle, params: CreateDownloadTaskParams) {
 #[tauri::command(async)]
 #[specta::specta]
 #[instrument(level = "error", skip_all)]
+pub fn create_audio_download_tasks(app: AppHandle, params: CreateAudioDownloadTaskParams) {
+    let download_manager = app.get_download_manager();
+    download_manager.create_download_tasks(&CreateDownloadTaskParams::Audio(params));
+}
+
+#[tauri::command(async)]
+#[specta::specta]
+#[instrument(level = "error", skip_all, fields(sid = sid))]
+pub async fn get_audio_song_info(
+    app: AppHandle,
+    sid: i64,
+) -> CommandResult<AudioSingleSearchResult> {
+    let bili_client = app.get_bili_client();
+    let result = bili_client
+        .get_audio_song_info(sid)
+        .await
+        .map_err(|err| CommandError::from("获取音频单曲信息失败", err))?;
+    Ok(result)
+}
+
+#[tauri::command(async)]
+#[specta::specta]
+#[instrument(level = "error", skip_all, fields(am_id = am_id))]
+pub async fn get_audio_menu_info(
+    app: AppHandle,
+    am_id: i64,
+) -> CommandResult<AudioMenuSearchResult> {
+    let bili_client = app.get_bili_client();
+    let result = bili_client
+        .get_audio_menu_info(am_id)
+        .await
+        .map_err(|err| CommandError::from("获取音频歌单信息失败", err))?;
+    Ok(result)
+}
+
+#[allow(clippy::needless_pass_by_value)]
+#[tauri::command(async)]
+#[specta::specta]
+#[instrument(level = "error", skip_all)]
+pub fn parse_search_input(
+    input: String,
+    search_type: SearchInputType,
+) -> CommandResult<SearchParams> {
+    parse_search_input_inner(&input, search_type)
+        .map_err(|err| CommandError::from("解析搜索输入失败", err))
+}
+
+#[allow(clippy::needless_pass_by_value)]
+#[tauri::command(async)]
+#[specta::specta]
+#[instrument(level = "error", skip_all)]
 pub fn pause_download_tasks(app: AppHandle, task_ids: Vec<String>) {
     let download_manager = app.get_download_manager();
     download_manager.pause_download_tasks(&task_ids);
@@ -325,9 +377,15 @@ pub fn restore_download_tasks(app: AppHandle) -> CommandResult<()> {
 #[specta::specta]
 #[instrument(level = "error", skip_all)]
 pub async fn search(app: AppHandle, params: SearchParams) -> CommandResult<SearchResult> {
-    use SearchParams::{Bangumi, Cheese, Fav, Normal, UserVideo};
+    use SearchParams::{AudioMenu, AudioSingle, Auto, Bangumi, Cheese, Fav, Normal, UserVideo};
+    let resolved_params = match params {
+        Auto(input) => parse_search_input_inner(&input, SearchInputType::Auto)
+            .map_err(|err| CommandError::from("解析搜索输入失败", err))?,
+        other => other,
+    };
+
     let bili_client = app.get_bili_client();
-    let search_result = match params {
+    let search_result = match resolved_params {
         Normal(params) => {
             let info = bili_client
                 .get_normal_info(params)
@@ -388,6 +446,26 @@ pub async fn search(app: AppHandle, params: SearchParams) -> CommandResult<Searc
                 .await
                 .map_err(|err| CommandError::from("获取收藏夹内容失败", err))?;
             SearchResult::Fav(FavSearchResult(info))
+        }
+        AudioSingle(params) => {
+            let result = bili_client
+                .get_audio_song_info(params.sid)
+                .await
+                .map_err(|err| CommandError::from("获取音频单曲信息失败", err))?;
+            SearchResult::AudioSingle(result)
+        }
+        AudioMenu(params) => {
+            let result = bili_client
+                .get_audio_menu_info(params.am_id)
+                .await
+                .map_err(|err| CommandError::from("获取音频歌单信息失败", err))?;
+            SearchResult::AudioMenu(result)
+        }
+        Auto(_) => {
+            return Err(CommandError::from(
+                "解析搜索输入失败",
+                eyre!("不支持嵌套的 Auto 搜索参数"),
+            ));
         }
     };
     Ok(search_result)

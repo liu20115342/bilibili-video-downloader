@@ -271,6 +271,7 @@ impl PluginManager {
         }
 
         let app_version = self.app.package_info().version.to_string();
+        let is_audio_zone = context.is_audio_zone();
 
         for runtime in &runtimes {
             if !runtime.enabled || !runtime.should_run_hook(hook_point) {
@@ -280,18 +281,27 @@ impl PluginManager {
             let input = context.to_input(&app_version)?;
             let output = match plugin_executor::execute_hook(runtime, &input).await {
                 Ok(output) => output,
-                Err(err) => match runtime.descriptor.failure_policy {
-                    bilibili_video_downloader_plugin_api::v1::PluginFailurePolicy::FailOpen => {
-                        let err_title = "插件执行出错，按照 FailOpen 继续其他任务";
-                        let message = err.to_message();
-                        tracing::error!(err_title, message);
+                Err(err) => {
+                    if is_audio_zone && is_legacy_audio_plugin_incompat_error(&err) {
+                        tracing::warn!(
+                            plugin_name = runtime.display_name(),
+                            "旧版插件不支持 EpisodeType::Audio 反序列化，已跳过该插件以保证音频下载任务正常执行: {err:#}"
+                        );
                         continue;
                     }
-                    bilibili_video_downloader_plugin_api::v1::PluginFailurePolicy::FailClosed => {
-                        let err = err.wrap_err("插件执行出错，按照 FailClosed 中断任务");
-                        return Err(err);
+                    match runtime.descriptor.failure_policy {
+                        bilibili_video_downloader_plugin_api::v1::PluginFailurePolicy::FailOpen => {
+                            let err_title = "插件执行出错，按照 FailOpen 继续其他任务";
+                            let message = err.to_message();
+                            tracing::error!(err_title, message);
+                            continue;
+                        }
+                        bilibili_video_downloader_plugin_api::v1::PluginFailurePolicy::FailClosed => {
+                            let err = err.wrap_err("插件执行出错，按照 FailClosed 中断任务");
+                            return Err(err);
+                        }
                     }
-                },
+                }
             };
 
             if let Err(err) = context.apply_output(output) {
@@ -348,4 +358,51 @@ fn remove_runtime_by_path(
         .iter()
         .position(|runtime| runtime.plugin_path == plugin_path)?;
     Some(runtimes.remove(remove_idx))
+}
+
+/// Detects deserialization errors returned by legacy V1 plugin dylibs compiled before
+/// `EpisodeTypeV1::Audio` was added (`rc=2` / `解析 hook 输入失败` / `unknown variant 'Audio'`).
+pub(crate) fn is_legacy_audio_plugin_incompat_error(err: &eyre::Report) -> bool {
+    let msg = format!("{err:#}");
+    let is_input_parse_rc2 = msg.contains("code=2") && msg.contains("解析 hook 输入失败");
+    let is_unknown_audio_variant = msg.contains("unknown variant") && msg.contains("Audio");
+    is_input_parse_rc2 || is_unknown_audio_variant
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::Deserialize;
+
+    use super::*;
+
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    enum LegacyEpisodeTypeV1 {
+        Normal,
+        Bangumi,
+        Cheese,
+    }
+
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    struct LegacyProgressStub {
+        episode_type: LegacyEpisodeTypeV1,
+    }
+
+    #[test]
+    fn detects_legacy_dylib_deserialization_failure_on_episode_type_audio() {
+        let json = serde_json::json!({ "episode_type": "Audio" });
+        let serde_err = serde_json::from_value::<LegacyProgressStub>(json)
+            .err()
+            .expect("legacy enum must reject Audio variant");
+
+        let simulated_dylib_err = eyre!(
+            "插件返回错误码: code=2, detail=解析 hook 输入失败: {serde_err}"
+        );
+        assert!(is_legacy_audio_plugin_incompat_error(&simulated_dylib_err));
+
+        // Genuine plugin business failure (rc=3) should NOT be masked as legacy incompatibility
+        let business_err = eyre!("插件返回错误码: code=3, detail=custom plugin failure");
+        assert!(!is_legacy_audio_plugin_incompat_error(&business_err));
+    }
 }

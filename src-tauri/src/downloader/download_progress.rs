@@ -13,6 +13,7 @@ use tracing::instrument;
 use uuid::Uuid;
 
 use crate::{
+    bili_client::AudioStreamError,
     config::{AudioOutputFormat, Config, DownloadMode, FileExistAction},
     downloader::{
         download_task::DownloadTask,
@@ -22,6 +23,7 @@ use crate::{
             cover_task::CoverTask,
             danmaku_task::DanmakuTask,
             json_task::JsonTask,
+            lyric_task::LyricTask,
             nfo_task::NfoTask,
             subtitle_task::SubtitleTask,
             video_process_task::VideoProcessTask,
@@ -34,10 +36,14 @@ use crate::{
         AfterPrepareContext, BeforeVideoProcessContext, HookContext, OnCompletedContext,
     },
     types::{
+        audio_info::{AudioMenuInfo, AudioSingleSearchResult, AudioSongInfo},
         audio_quality::AudioQuality,
+        audio_zone_quality::AudioZoneQuality,
         bangumi_info::BangumiInfo,
         cheese_info::CheeseInfo,
         codec_type::CodecType,
+        create_download_task_params::AudioMenuSongItem,
+        fav_info::MediaInFav,
         normal_info::{NormalInfo, UgcSeason},
         restart_download_task_params::RestartDownloadTaskParams,
         task_fail_reason::TaskFailReason,
@@ -78,6 +84,10 @@ pub struct DownloadProgress {
     pub cover_task: CoverTask,
     pub nfo_task: NfoTask,
     pub json_task: JsonTask,
+    pub lyric_task: LyricTask,
+    pub song_id: Option<i64>,
+    pub audio_singer: Option<String>,
+    pub audio_zone_quality: Option<AudioZoneQuality>,
     pub create_ts: u64,
     pub completed_ts: Option<u64>,
     pub is_drm: bool,
@@ -158,6 +168,10 @@ impl DownloadProgress {
             cover_task: tasks.cover,
             nfo_task: tasks.nfo,
             json_task: tasks.json,
+            lyric_task: LyricTask::default(),
+            song_id: None,
+            audio_singer: None,
+            audio_zone_quality: None,
             create_ts,
             completed_ts: None,
             is_drm: false,
@@ -212,6 +226,10 @@ impl DownloadProgress {
             cover_task: tasks.cover,
             nfo_task: tasks.nfo,
             json_task: tasks.json,
+            lyric_task: LyricTask::default(),
+            song_id: None,
+            audio_singer: None,
+            audio_zone_quality: None,
             create_ts,
             completed_ts: None,
             is_drm: false,
@@ -222,6 +240,38 @@ impl DownloadProgress {
         };
 
         Ok(progress)
+    }
+
+    #[instrument(level = "error", skip_all)]
+    pub fn from_audio_single(
+        app: &AppHandle,
+        song: &AudioSongInfo,
+        audio_zone_quality: Option<AudioZoneQuality>,
+    ) -> eyre::Result<Self> {
+        let config = app.get_config().read().clone();
+        create_audio_single_progress(&config, song, audio_zone_quality)
+    }
+
+    #[instrument(level = "error", skip_all)]
+    pub fn from_audio_menu(
+        app: &AppHandle,
+        menu_info: &AudioMenuInfo,
+        songs: &[AudioMenuSongItem],
+        audio_zone_quality: Option<AudioZoneQuality>,
+    ) -> eyre::Result<Vec<Self>> {
+        let config = app.get_config().read().clone();
+        create_audio_menu_progresses(&config, menu_info, songs, audio_zone_quality)
+    }
+
+    #[instrument(level = "error", skip_all)]
+    pub fn from_audio_fav(
+        app: &AppHandle,
+        fav_title: &str,
+        medias: &[MediaInFav],
+        audio_zone_quality: Option<AudioZoneQuality>,
+    ) -> eyre::Result<Vec<Self>> {
+        let config = app.get_config().read().clone();
+        create_audio_fav_progresses(&config, fav_title, medias, audio_zone_quality)
     }
 
     #[instrument(level = "error", skip_all)]
@@ -322,6 +372,16 @@ impl DownloadProgress {
                 .await
                 .wrap_err("音频后处理失败")?;
             tracing::debug!("音频后处理任务完成");
+        }
+
+        if !self.lyric_task.is_completed() {
+            let mut lyric_task = self.lyric_task.clone();
+            lyric_task
+                .process(download_task, self, &mut episode_info)
+                .await
+                .wrap_err("下载歌词失败")?;
+            self.lyric_task = lyric_task;
+            tracing::debug!("歌词下载任务完成");
         }
 
         if !self.danmaku_task.is_completed() {
@@ -542,12 +602,132 @@ impl DownloadProgress {
                     self.apply_audio_prepare_outcome(outcome)?;
                 }
             }
+            EpisodeType::Audio => {
+                let song_id = self
+                    .song_id
+                    .ok_or_eyre("progress中的song_id为None，无法获取音频区链接")?;
+
+                // Lazily hydrate singer / lyric_url / cover from songs/playing if missing
+                // (e.g. tasks created from AM playlist or Favorites where list API lacks them).
+                let need_song_detail = self.audio_singer.is_none()
+                    || (self.lyric_task.selected
+                        && self.lyric_task.url.is_none()
+                        && !self.lyric_task.no_lyric)
+                    || self.cover_task.url.is_empty();
+                if need_song_detail {
+                    match bili_client
+                        .get_audio_song_info(song_id)
+                        .await
+                        .wrap_err("获取音频详情失败")?
+                    {
+                        AudioSingleSearchResult::Available { song } => {
+                            if !song.is_cacheable {
+                                self.fail_reason = Some(TaskFailReason::AudioUnplayable);
+                                return Err(eyre!("该音频仅支持试听或不可下载"));
+                            }
+                            self.hydrate_from_audio_song_info(&song);
+                        }
+                        AudioSingleSearchResult::Offlined { .. }
+                        | AudioSingleSearchResult::NotFound { .. } => {
+                            self.fail_reason = Some(TaskFailReason::AudioOfflined { song_id });
+                            return Err(eyre!("该音频(au{song_id})已下架或不存在"));
+                        }
+                    }
+                }
+
+                if need_prepare_audio {
+                    let requested = self.audio_zone_quality.unwrap_or(AudioZoneQuality::Unknown);
+                    let stream_url = match bili_client.get_audio_stream_url(song_id, requested).await
+                    {
+                        Ok(stream_url) => stream_url,
+                        Err(AudioStreamError::Offlined(sid)) => {
+                            self.fail_reason = Some(TaskFailReason::AudioOfflined { song_id: sid });
+                            return Err(eyre!("该音频(au{sid})已下架或不存在"));
+                        }
+                        Err(AudioStreamError::Unplayable) => {
+                            self.fail_reason = Some(TaskFailReason::AudioUnplayable);
+                            return Err(eyre!("该音频仅支持试听或暂无可用音频流"));
+                        }
+                        Err(AudioStreamError::Other(err)) => {
+                            return Err(err.wrap_err("获取音频区音频流链接失败"));
+                        }
+                    };
+
+                    let actual = stream_url.actual_quality();
+                    self.apply_audio_zone_quality_outcome(requested, actual);
+                    self.audio_task
+                        .prepare_audio_zone(app, stream_url.cdns)
+                        .await
+                        .wrap_err("准备音频区下载分片失败")?;
+                    self.sync_audio_output_format_and_dolby_notice();
+                }
+            }
         }
 
         self.update_fmt_fields(app)
             .wrap_err("更新需要格式化的字段失败")?;
 
         Ok(())
+    }
+
+    pub fn is_raw_flac_source(&self) -> bool {
+        self.episode_type == EpisodeType::Audio
+            && self.audio_zone_quality == Some(AudioZoneQuality::AudioLossless)
+    }
+
+    pub fn hydrate_from_audio_song_info(&mut self, song: &AudioSongInfo) {
+        if self.audio_singer.is_none() {
+            let trimmed = song.author.trim();
+            if !trimmed.is_empty() {
+                self.audio_singer = Some(trimmed.to_string());
+            }
+        }
+        if self.up_name.as_deref().is_none_or(str::is_empty) && !song.uname.is_empty() {
+            self.up_name = Some(song.uname.clone());
+        }
+        if self.up_uid.is_none() && song.uid > 0 {
+            self.up_uid = Some(song.uid);
+        }
+        if self.up_avatar.as_deref().is_none_or(str::is_empty) && !song.up_avatar.is_empty() {
+            self.up_avatar = Some(song.up_avatar.clone());
+        }
+        if self.cover_task.url.is_empty() && !song.cover.is_empty() {
+            self.cover_task.url = song.cover.clone();
+        }
+        if self.duration == 0 && song.duration > 0 {
+            self.duration = song.duration;
+        }
+        if self.pub_ts == 0 && song.pub_ts > 0 {
+            self.pub_ts = song.pub_ts;
+        }
+        if self.aid == 0
+            && let Some(aid) = song.aid
+        {
+            self.aid = aid;
+        }
+        if self.bvid.is_none() && song.bvid.is_some() {
+            self.bvid = song.bvid.clone();
+        }
+        if self.lyric_task.url.is_none() {
+            if let Some(url) = &song.lyric_url {
+                self.lyric_task.url = Some(url.clone());
+                self.lyric_task.no_lyric = false;
+            } else {
+                self.lyric_task.no_lyric = true;
+            }
+        }
+    }
+
+    pub fn apply_audio_zone_quality_outcome(
+        &mut self,
+        requested: AudioZoneQuality,
+        actual: AudioZoneQuality,
+    ) {
+        self.audio_zone_quality = Some(actual);
+        if requested == AudioZoneQuality::AudioLossless && actual != AudioZoneQuality::AudioLossless
+        {
+            self.push_notice(TaskNotice::VipQualityFallback { requested, actual });
+        }
     }
 
     pub fn is_audio_only(&self) -> bool {
@@ -663,6 +843,9 @@ impl DownloadProgress {
             video_quality: self.video_task.video_quality,
             codec_type: self.video_task.codec_type,
             audio_quality: self.audio_task.audio_quality,
+            song_id: self.song_id,
+            audio_singer: self.audio_singer.clone(),
+            audio_zone_quality: self.audio_zone_quality,
         }
     }
 
@@ -691,6 +874,7 @@ impl DownloadProgress {
             && self.audio_task.is_completed()
             && self.video_process_task.is_completed()
             && self.audio_process_task.is_completed()
+            && self.lyric_task.is_completed()
             && self.danmaku_task.is_completed()
             && self.subtitle_task.is_completed()
             && self.cover_task.is_completed()
@@ -703,6 +887,7 @@ impl DownloadProgress {
         self.audio_task.mark_uncompleted();
         self.video_process_task.mark_uncompleted();
         self.audio_process_task.mark_uncompleted();
+        self.lyric_task.mark_uncompleted();
         self.danmaku_task.mark_uncompleted();
         self.subtitle_task.mark_uncompleted();
         self.cover_task.mark_uncompleted();
@@ -721,7 +906,13 @@ impl DownloadProgress {
             .actual_output_format
             .unwrap_or(self.audio_process_task.output_format);
         match effective_format {
-            AudioOutputFormat::Original => "m4a",
+            AudioOutputFormat::Original => {
+                if self.is_raw_flac_source() {
+                    "flac"
+                } else {
+                    "m4a"
+                }
+            }
             AudioOutputFormat::Mp3 => "mp3",
             AudioOutputFormat::Flac => "flac",
         }
@@ -738,6 +929,8 @@ impl DownloadProgress {
         } else if !self.video_task.selected && self.audio_task.selected {
             if self.audio_process_task.selected {
                 format!("{}.{}", self.filename, self.target_audio_ext())
+            } else if self.is_raw_flac_source() {
+                format!("{}.flac", self.filename)
             } else {
                 format!("{}.m4a", self.filename)
             }
@@ -749,6 +942,46 @@ impl DownloadProgress {
     }
 
     pub fn apply_restart_params(&mut self, params: &RestartDownloadTaskParams) {
+        if self.episode_type == EpisodeType::Audio {
+            self.video_task.selected = false;
+            self.audio_task.selected = true;
+            self.video_process_task.merge_selected = false;
+            self.video_process_task.embed_chapter_selected = false;
+            self.video_process_task.embed_skip_selected = false;
+            self.audio_process_task.selected = true;
+            if let Some(quality) = params.audio_zone_quality {
+                self.audio_zone_quality = Some(quality);
+            }
+            if let Some(output_format) = params.audio_output_format {
+                self.audio_process_task.output_format = output_format;
+            }
+            if let Some(mp3_bitrate) = params.audio_mp3_bitrate {
+                self.audio_process_task.mp3_bitrate = mp3_bitrate;
+            }
+            if let Some(embed_metadata) = params.audio_embed_metadata {
+                self.audio_process_task.embed_metadata = embed_metadata;
+            }
+            if let Some(embed_cover) = params.audio_embed_cover {
+                self.audio_process_task.embed_cover = embed_cover;
+            }
+            self.audio_process_task.actual_output_format = None;
+            self.audio_process_task.output_filename = None;
+
+            if let Some(download_lyric) = params.download_lyric {
+                self.lyric_task.selected = download_lyric;
+            }
+            self.subtitle_task.selected = false;
+            self.danmaku_task.xml_selected = false;
+            self.danmaku_task.ass_selected = false;
+            self.danmaku_task.json_selected = false;
+            self.nfo_task.selected = false;
+            self.cover_task.selected = params.cover_task_selected;
+            self.json_task.selected = params.json_task_selected;
+
+            self.fail_reason = None;
+            self.notices.clear();
+            return;
+        }
         let (video_selected, audio_selected, is_audio_only) = match params.download_mode {
             Some(DownloadMode::VideoAndAudio) => (true, true, false),
             Some(DownloadMode::VideoOnly) => (true, false, false),
@@ -854,6 +1087,10 @@ fn create_normal_progresses_for_single(
             cover_task: tasks.cover,
             nfo_task: tasks.nfo,
             json_task: tasks.json,
+            lyric_task: LyricTask::default(),
+            song_id: None,
+            audio_singer: None,
+            audio_zone_quality: None,
             create_ts,
             completed_ts: None,
             is_drm: false,
@@ -896,6 +1133,10 @@ fn create_normal_progresses_for_single(
             cover_task: tasks.cover,
             nfo_task: tasks.nfo,
             json_task: tasks.json,
+            lyric_task: LyricTask::default(),
+            song_id: None,
+            audio_singer: None,
+            audio_zone_quality: None,
             create_ts,
             completed_ts: None,
             is_drm: false,
@@ -938,6 +1179,10 @@ fn create_normal_progresses_for_single(
             cover_task: tasks.cover.clone(),
             nfo_task: tasks.nfo.clone(),
             json_task: tasks.json.clone(),
+            lyric_task: LyricTask::default(),
+            song_id: None,
+            audio_singer: None,
+            audio_zone_quality: None,
             create_ts,
             completed_ts: None,
             is_drm: false,
@@ -1014,6 +1259,10 @@ fn create_normal_progresses_for_season(
             cover_task: tasks.cover,
             nfo_task: tasks.nfo,
             json_task: tasks.json,
+            lyric_task: LyricTask::default(),
+            song_id: None,
+            audio_singer: None,
+            audio_zone_quality: None,
             create_ts,
             completed_ts: None,
             is_drm: false,
@@ -1056,6 +1305,10 @@ fn create_normal_progresses_for_season(
             cover_task: tasks.cover,
             nfo_task: tasks.nfo,
             json_task: tasks.json,
+            lyric_task: LyricTask::default(),
+            song_id: None,
+            audio_singer: None,
+            audio_zone_quality: None,
             create_ts,
             completed_ts: None,
             is_drm: false,
@@ -1099,6 +1352,10 @@ fn create_normal_progresses_for_season(
             cover_task: tasks.cover.clone(),
             nfo_task: tasks.nfo.clone(),
             json_task: tasks.json.clone(),
+            lyric_task: LyricTask::default(),
+            song_id: None,
+            audio_singer: None,
+            audio_zone_quality: None,
             create_ts,
             completed_ts: None,
             is_drm: false,
@@ -1113,6 +1370,218 @@ fn create_normal_progresses_for_season(
     Ok(progresses)
 }
 
+#[allow(clippy::too_many_lines)]
+#[instrument(level = "error", skip_all)]
+pub(crate) fn create_audio_single_progress(
+    config: &Config,
+    song: &AudioSongInfo,
+    audio_zone_quality: Option<AudioZoneQuality>,
+) -> eyre::Result<DownloadProgress> {
+    let create_ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let tasks = Tasks::new_for_audio_zone(
+        config,
+        &song.cover,
+        song.lyric_url.clone(),
+        !song.has_lyric,
+    );
+    let audio_singer = (!song.author.trim().is_empty()).then(|| song.author.trim().to_string());
+
+    Ok(DownloadProgress {
+        task_id: Uuid::new_v4().to_string(),
+        episode_type: EpisodeType::Audio,
+        aid: song.aid.unwrap_or(0),
+        bvid: song.bvid.clone(),
+        cid: song.cid.unwrap_or(0),
+        ep_id: None,
+        duration: song.duration,
+        pub_ts: song.pub_ts,
+        collection_title: song.title.clone(),
+        part_title: None,
+        part_order: None,
+        episode_title: song.title.clone(),
+        episode_order: 1,
+        up_name: (!song.uname.is_empty()).then(|| song.uname.clone()),
+        up_uid: (song.uid > 0).then_some(song.uid),
+        up_avatar: (!song.up_avatar.is_empty()).then(|| song.up_avatar.clone()),
+        episode_dir: PathBuf::new(),
+        filename: String::new(),
+        video_task: tasks.video,
+        audio_task: tasks.audio,
+        video_process_task: tasks.video_process,
+        audio_process_task: tasks.audio_process,
+        danmaku_task: tasks.danmaku,
+        subtitle_task: tasks.subtitle,
+        cover_task: tasks.cover,
+        nfo_task: tasks.nfo,
+        json_task: tasks.json,
+        lyric_task: tasks.lyric,
+        song_id: Some(song.sid),
+        audio_singer,
+        audio_zone_quality: Some(audio_zone_quality.unwrap_or(AudioZoneQuality::Unknown)),
+        create_ts,
+        completed_ts: None,
+        is_drm: false,
+        is_preview: song.is_preview_only,
+        fail_reason: None,
+        notices: Vec::new(),
+        fav_title: None,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+#[instrument(level = "error", skip_all)]
+pub(crate) fn create_audio_menu_progresses(
+    config: &Config,
+    menu_info: &AudioMenuInfo,
+    songs: &[AudioMenuSongItem],
+    audio_zone_quality: Option<AudioZoneQuality>,
+) -> eyre::Result<Vec<DownloadProgress>> {
+    let create_ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let mut progresses = Vec::with_capacity(songs.len());
+
+    for (idx, item) in songs.iter().enumerate() {
+        let song = &item.song;
+        #[allow(clippy::cast_possible_wrap)]
+        let track_order = if item.track_order > 0 {
+            item.track_order
+        } else {
+            idx as i64 + 1
+        };
+        // menus/<am_id> omits lyric_url (always null), so leave no_lyric = false for lazy hydration
+        let tasks = Tasks::new_for_audio_zone(config, &song.cover, song.lyric_url.clone(), false);
+        let audio_singer =
+            (!song.author.trim().is_empty()).then(|| song.author.trim().to_string());
+        let collection_title = if menu_info.title.trim().is_empty() {
+            song.title.clone()
+        } else {
+            menu_info.title.clone()
+        };
+
+        progresses.push(DownloadProgress {
+            task_id: Uuid::new_v4().to_string(),
+            episode_type: EpisodeType::Audio,
+            aid: song.aid.unwrap_or(0),
+            bvid: song.bvid.clone(),
+            cid: song.cid.unwrap_or(0),
+            ep_id: None,
+            duration: song.duration,
+            pub_ts: song.pub_ts,
+            collection_title,
+            part_title: None,
+            part_order: None,
+            episode_title: song.title.clone(),
+            episode_order: track_order,
+            up_name: (!song.uname.is_empty()).then(|| song.uname.clone()),
+            up_uid: (song.uid > 0).then_some(song.uid),
+            up_avatar: (!song.up_avatar.is_empty()).then(|| song.up_avatar.clone()),
+            episode_dir: PathBuf::new(),
+            filename: String::new(),
+            video_task: tasks.video,
+            audio_task: tasks.audio,
+            video_process_task: tasks.video_process,
+            audio_process_task: tasks.audio_process,
+            danmaku_task: tasks.danmaku,
+            subtitle_task: tasks.subtitle,
+            cover_task: tasks.cover,
+            nfo_task: tasks.nfo,
+            json_task: tasks.json,
+            lyric_task: tasks.lyric,
+            song_id: Some(song.sid),
+            audio_singer,
+            audio_zone_quality: Some(audio_zone_quality.unwrap_or(AudioZoneQuality::Unknown)),
+            create_ts,
+            completed_ts: None,
+            is_drm: false,
+            is_preview: song.is_preview_only,
+            fail_reason: None,
+            notices: Vec::new(),
+            fav_title: None,
+        });
+    }
+
+    Ok(progresses)
+}
+
+#[allow(clippy::too_many_lines)]
+#[instrument(level = "error", skip_all)]
+pub(crate) fn create_audio_fav_progresses(
+    config: &Config,
+    fav_title: &str,
+    medias: &[MediaInFav],
+    audio_zone_quality: Option<AudioZoneQuality>,
+) -> eyre::Result<Vec<DownloadProgress>> {
+    let create_ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let trimmed_fav = fav_title.trim();
+    let fav_title_opt = (!trimmed_fav.is_empty()).then(|| trimmed_fav.to_string());
+    let mut progresses = Vec::new();
+
+    for (idx, media) in medias.iter().enumerate() {
+        if media.type_field != 12 {
+            tracing::warn!(
+                media_id = media.id,
+                media_type = media.type_field,
+                "跳过非音频区收藏夹条目(type != 12)"
+            );
+            continue;
+        }
+        // MediaInFav lacks lyric_url and audio_singer; both will be hydrated lazily during prepare
+        let tasks = Tasks::new_for_audio_zone(config, &media.cover, None, false);
+        let collection_title = fav_title_opt
+            .clone()
+            .unwrap_or_else(|| media.title.clone());
+        let pub_ts = if media.pubtime > 0 {
+            media.pubtime
+        } else {
+            media.ctime
+        };
+        #[allow(clippy::cast_possible_wrap)]
+        let episode_order = idx as i64 + 1;
+
+        progresses.push(DownloadProgress {
+            task_id: Uuid::new_v4().to_string(),
+            episode_type: EpisodeType::Audio,
+            aid: 0,
+            bvid: (!media.bvid.trim().is_empty()).then(|| media.bvid.clone()),
+            cid: 0,
+            ep_id: None,
+            duration: media.duration,
+            pub_ts,
+            collection_title,
+            part_title: None,
+            part_order: None,
+            episode_title: media.title.clone(),
+            episode_order,
+            up_name: (!media.upper.name.is_empty()).then(|| media.upper.name.clone()),
+            up_uid: (media.upper.mid > 0).then_some(media.upper.mid),
+            up_avatar: (!media.upper.face.is_empty()).then(|| media.upper.face.clone()),
+            episode_dir: PathBuf::new(),
+            filename: String::new(),
+            video_task: tasks.video,
+            audio_task: tasks.audio,
+            video_process_task: tasks.video_process,
+            audio_process_task: tasks.audio_process,
+            danmaku_task: tasks.danmaku,
+            subtitle_task: tasks.subtitle,
+            cover_task: tasks.cover,
+            nfo_task: tasks.nfo,
+            json_task: tasks.json,
+            lyric_task: tasks.lyric,
+            song_id: Some(media.id),
+            audio_singer: None,
+            audio_zone_quality: Some(audio_zone_quality.unwrap_or(AudioZoneQuality::Unknown)),
+            create_ts,
+            completed_ts: None,
+            is_drm: false,
+            is_preview: false,
+            fail_reason: None,
+            notices: Vec::new(),
+            fav_title: fav_title_opt.clone(),
+        });
+    }
+
+    Ok(progresses)
+}
+
 struct Tasks {
     video: VideoTask,
     audio: AudioTask,
@@ -1123,6 +1592,7 @@ struct Tasks {
     cover: CoverTask,
     nfo: NfoTask,
     json: JsonTask,
+    lyric: LyricTask,
 }
 
 impl Tasks {
@@ -1242,6 +1712,8 @@ impl Tasks {
             completed: false,
         };
 
+        let lyric = LyricTask::default();
+
         Self {
             video,
             audio,
@@ -1252,6 +1724,109 @@ impl Tasks {
             cover,
             nfo,
             json,
+            lyric,
+        }
+    }
+
+    /// Creates task flags for `EpisodeType::Audio`.
+    /// Forces video, video_process, danmaku, subtitle, and NFO tasks OFF so audio-zone tasks
+    /// never invoke video endpoints with `cid=0`.
+    fn new_for_audio_zone(
+        config: &Config,
+        cover_url: &str,
+        lyric_url: Option<String>,
+        no_lyric: bool,
+    ) -> Self {
+        let video = VideoTask {
+            selected: false,
+            url: String::new(),
+            video_quality: VideoQuality::Unknown,
+            codec_type: CodecType::Unknown,
+            content_length: 0,
+            chunks: Vec::new(),
+            completed: false,
+            skipped: false,
+        };
+
+        let audio = AudioTask {
+            selected: true,
+            url: String::new(),
+            audio_quality: AudioQuality::Unknown,
+            content_length: 0,
+            chunks: Vec::new(),
+            completed: false,
+            skipped: false,
+        };
+
+        let video_process = VideoProcessTask {
+            merge_selected: false,
+            embed_chapter_selected: false,
+            embed_skip_selected: false,
+            completed: false,
+            skipped: false,
+        };
+
+        let audio_process = AudioProcessTask {
+            selected: true,
+            output_format: config.audio_output_format,
+            mp3_bitrate: config.audio_mp3_bitrate,
+            embed_metadata: config.audio_embed_metadata,
+            embed_cover: config.audio_embed_cover,
+            actual_output_format: None,
+            output_filename: None,
+            skipped: false,
+            completed: false,
+        };
+
+        let danmaku = DanmakuTask {
+            xml_selected: false,
+            ass_selected: false,
+            json_selected: false,
+            completed: false,
+            skipped: false,
+        };
+
+        let subtitle = SubtitleTask {
+            selected: false,
+            completed: false,
+        };
+
+        let cover = CoverTask {
+            selected: config.audio_only_extra.download_cover,
+            url: cover_url.to_string(),
+            completed: false,
+        };
+
+        let nfo = NfoTask {
+            selected: false,
+            completed: false,
+            skipped: false,
+        };
+
+        let json = JsonTask {
+            selected: config.audio_only_extra.download_json,
+            completed: false,
+        };
+
+        let lyric = LyricTask {
+            selected: config.download_lyric,
+            url: lyric_url,
+            no_lyric,
+            skipped: false,
+            completed: false,
+        };
+
+        Self {
+            video,
+            audio,
+            video_process,
+            audio_process,
+            danmaku,
+            subtitle,
+            cover,
+            nfo,
+            json,
+            lyric,
         }
     }
 }
@@ -1672,5 +2247,256 @@ mod tests {
         assert!(progress.is_completed());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_completed_task_json_gets_completed_default_lyric_task() {
+        let legacy_json = serde_json::json!({
+            "task_id": "legacy-m1-task",
+            "episode_type": "Normal",
+            "video_task": { "selected": false, "completed": false },
+            "audio_task": { "selected": true, "completed": true },
+            "video_process_task": { "merge_selected": false },
+            "audio_process_task": { "selected": true, "completed": true, "output_filename": "song.mp3" }
+        })
+        .to_string();
+
+        let progress: DownloadProgress = serde_json::from_str(&legacy_json).unwrap();
+        assert!(progress.lyric_task.is_completed());
+        assert!(!progress.lyric_task.selected);
+        assert_eq!(progress.song_id, None);
+        assert_eq!(progress.audio_singer, None);
+        assert_eq!(progress.audio_zone_quality, None);
+        assert!(progress.is_completed());
+    }
+
+    #[test]
+    fn audio_zone_task_creation_forces_non_audio_tasks_off_and_locks_options() {
+        let mut config = Config::from_json_str("{}", Path::new("/tmp/app_data"));
+        // Even with VideoAndAudio mode and all video extras enabled, EpisodeType::Audio MUST force them OFF!
+        config.download_mode = DownloadMode::VideoAndAudio;
+        config.auto_merge = true;
+        config.embed_chapter = true;
+        config.embed_skip = true;
+        config.download_xml_danmaku = true;
+        config.download_ass_danmaku = true;
+        config.download_json_danmaku = true;
+        config.download_subtitle = true;
+        config.download_nfo = true;
+        config.download_cover = true;
+        config.download_json = true;
+        config.download_lyric = true;
+        config.audio_output_format = AudioOutputFormat::Flac;
+        config.audio_mp3_bitrate = AudioBitrate::K192;
+        config.audio_embed_metadata = true;
+        config.audio_embed_cover = true;
+        config.audio_only_extra = AudioOnlyExtraConfig {
+            download_xml_danmaku: true,
+            download_ass_danmaku: true,
+            download_json_danmaku: true,
+            download_subtitle: true,
+            download_cover: true,
+            download_nfo: true,
+            download_json: false,
+        };
+
+        let song = AudioSongInfo {
+            sid: 15664,
+            title: "威风堂堂".to_string(),
+            author: "茶理理".to_string(),
+            uname: "茶理理理子".to_string(),
+            uid: 684_169,
+            up_avatar: "https://example.com/avatar.jpg".to_string(),
+            cover: "https://example.com/cover.jpg".to_string(),
+            duration: 200,
+            pub_ts: 1_502_347_604,
+            lyric_url: Some("https://example.com/15664.lrc".to_string()),
+            has_lyric: true,
+            bvid: Some("BV1Ps411Z7wy".to_string()),
+            ..Default::default()
+        };
+
+        let single = create_audio_single_progress(&config, &song, Some(AudioZoneQuality::Audio320K))
+            .expect("should create single audio progress");
+        assert_eq!(single.episode_type, EpisodeType::Audio);
+        assert_eq!(single.song_id, Some(15664));
+        assert_eq!(single.audio_singer.as_deref(), Some("茶理理"));
+        assert_eq!(single.audio_zone_quality, Some(AudioZoneQuality::Audio320K));
+        assert!(!single.video_task.selected);
+        assert!(single.audio_task.selected);
+        assert!(!single.video_process_task.merge_selected);
+        assert!(!single.video_process_task.embed_chapter_selected);
+        assert!(!single.video_process_task.embed_skip_selected);
+        assert!(!single.danmaku_task.xml_selected);
+        assert!(!single.danmaku_task.ass_selected);
+        assert!(!single.danmaku_task.json_selected);
+        assert!(!single.subtitle_task.selected);
+        assert!(!single.nfo_task.selected);
+        assert!(single.audio_process_task.selected);
+        assert_eq!(
+            single.audio_process_task.output_format,
+            AudioOutputFormat::Flac
+        );
+        assert_eq!(single.audio_process_task.mp3_bitrate, AudioBitrate::K192);
+        assert!(single.lyric_task.selected);
+        assert_eq!(
+            single.lyric_task.url.as_deref(),
+            Some("https://example.com/15664.lrc")
+        );
+        assert!(!single.lyric_task.no_lyric);
+        assert!(single.cover_task.selected);
+        assert!(!single.json_task.selected);
+
+        // Batch AM menu sets menu_title as album (collection_title) and 1-based track_order
+        let menu_info = AudioMenuInfo {
+            am_id: 10624,
+            title: "新曲推荐".to_string(),
+            ..Default::default()
+        };
+        let mut menu_song = song.clone();
+        menu_song.lyric_url = None;
+        menu_song.has_lyric = false;
+        let menu_tasks = create_audio_menu_progresses(
+            &config,
+            &menu_info,
+            &[AudioMenuSongItem {
+                song: menu_song,
+                track_order: 3,
+            }],
+            None,
+        )
+        .unwrap();
+        assert_eq!(menu_tasks.len(), 1);
+        assert_eq!(menu_tasks[0].collection_title, "新曲推荐");
+        assert_eq!(menu_tasks[0].episode_order, 3);
+        assert_eq!(
+            menu_tasks[0].audio_zone_quality,
+            Some(AudioZoneQuality::Unknown)
+        );
+        assert!(!menu_tasks[0].lyric_task.no_lyric); // must remain false for lazy hydration
+
+        // Batch Fav filters type == 12 and passes fav_title
+        let medias = vec![
+            MediaInFav {
+                id: 999,
+                type_field: 2, // video, should be skipped
+                title: "Video Item".to_string(),
+                ..Default::default()
+            },
+            MediaInFav {
+                id: 15664,
+                type_field: 12,
+                title: "威风堂堂".to_string(),
+                cover: "https://example.com/c.jpg".to_string(),
+                duration: 200,
+                ..Default::default()
+            },
+        ];
+        let fav_tasks = create_audio_fav_progresses(&config, "我的歌单收藏", &medias, None).unwrap();
+        assert_eq!(fav_tasks.len(), 1);
+        assert_eq!(fav_tasks[0].song_id, Some(15664));
+        assert_eq!(fav_tasks[0].fav_title.as_deref(), Some("我的歌单收藏"));
+        assert_eq!(fav_tasks[0].collection_title, "我的歌单收藏");
+        assert_eq!(fav_tasks[0].audio_singer, None); // hydrated lazily
+    }
+
+    #[test]
+    fn audio_zone_raw_flac_ext_vip_fallback_and_restart_guard() {
+        let mut progress = DownloadProgress {
+            episode_type: EpisodeType::Audio,
+            song_id: Some(15664),
+            episode_dir: PathBuf::from("/tmp/music"),
+            filename: "lossless_song".to_string(),
+            audio_zone_quality: Some(AudioZoneQuality::AudioLossless),
+            ..Default::default()
+        };
+        progress.audio_task.selected = true;
+        progress.audio_process_task.selected = true;
+        progress.audio_process_task.output_format = AudioOutputFormat::Original;
+
+        assert!(progress.is_raw_flac_source());
+        assert_eq!(progress.target_audio_ext(), "flac");
+        assert_eq!(
+            progress.resolve_output_file(),
+            (
+                PathBuf::from("/tmp/music/lossless_song.flac"),
+                "lossless_song.flac".to_string()
+            )
+        );
+
+        progress.audio_process_task.output_format = AudioOutputFormat::Mp3;
+        assert_eq!(progress.target_audio_ext(), "mp3");
+
+        // Explicit Lossless downgraded to 320K records VipQualityFallback (deduplicated)
+        progress.apply_audio_zone_quality_outcome(
+            AudioZoneQuality::AudioLossless,
+            AudioZoneQuality::Audio320K,
+        );
+        progress.apply_audio_zone_quality_outcome(
+            AudioZoneQuality::AudioLossless,
+            AudioZoneQuality::Audio320K,
+        );
+        assert_eq!(
+            progress.notices,
+            vec![TaskNotice::VipQualityFallback {
+                requested: AudioZoneQuality::AudioLossless,
+                actual: AudioZoneQuality::Audio320K,
+            }]
+        );
+        assert!(!progress.is_raw_flac_source());
+        progress.audio_process_task.output_format = AudioOutputFormat::Original;
+        assert_eq!(progress.target_audio_ext(), "m4a");
+
+        // Auto-highest (Unknown) downgraded to 320K does NOT emit VipQualityFallback
+        progress.notices.clear();
+        progress.apply_audio_zone_quality_outcome(
+            AudioZoneQuality::Unknown,
+            AudioZoneQuality::Audio320K,
+        );
+        assert!(progress.notices.is_empty());
+
+        // Restarting EpisodeType::Audio keeps video/danmaku/subtitle/nfo OFF and applies audio zone options
+        let restart_params = RestartDownloadTaskParams {
+            task_id: "t-audio".to_string(),
+            video_task_selected: true,
+            audio_task_selected: false,
+            merge_selected: true,
+            embed_chapter_selected: true,
+            embed_skip_selected: true,
+            subtitle_task_selected: true,
+            xml_danmaku_selected: true,
+            ass_danmaku_selected: true,
+            json_danmaku_selected: true,
+            nfo_task_selected: true,
+            cover_task_selected: true,
+            json_task_selected: true,
+            audio_zone_quality: Some(AudioZoneQuality::AudioLossless),
+            audio_output_format: Some(AudioOutputFormat::Flac),
+            audio_mp3_bitrate: Some(AudioBitrate::K320),
+            audio_embed_metadata: Some(true),
+            audio_embed_cover: Some(false),
+            download_lyric: Some(false),
+            ..Default::default()
+        };
+        progress.apply_restart_params(&restart_params);
+        assert!(!progress.video_task.selected);
+        assert!(progress.audio_task.selected);
+        assert!(progress.audio_process_task.selected);
+        assert!(!progress.video_process_task.merge_selected);
+        assert!(!progress.danmaku_task.xml_selected);
+        assert!(!progress.subtitle_task.selected);
+        assert!(!progress.nfo_task.selected);
+        assert!(!progress.lyric_task.selected);
+        assert!(progress.cover_task.selected);
+        assert!(progress.json_task.selected);
+        assert_eq!(
+            progress.audio_zone_quality,
+            Some(AudioZoneQuality::AudioLossless)
+        );
+        assert_eq!(
+            progress.audio_process_task.output_format,
+            AudioOutputFormat::Flac
+        );
+        assert!(!progress.audio_process_task.embed_cover);
     }
 }

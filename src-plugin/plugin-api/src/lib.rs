@@ -186,6 +186,8 @@ pub mod v1 {
         pub audio_embed_metadata: bool,
         #[serde(default = "default_true")]
         pub audio_embed_cover: bool,
+        #[serde(default = "default_true")]
+        pub download_lyric: bool,
         #[serde(default)]
         pub audio_only_extra: AudioOnlyExtraConfigV1,
         pub auto_merge: bool,
@@ -219,6 +221,22 @@ pub mod v1 {
         Normal,
         Bangumi,
         Cheese,
+        Audio,
+    }
+
+    #[derive(Default, Debug, Clone, Copy, Hash, Eq, PartialEq, Serialize, Deserialize)]
+    #[repr(i64)]
+    pub enum AudioZoneQualityV1 {
+        #[default]
+        Unknown = -1,
+        #[serde(rename = "128K")]
+        Audio128K = 0,
+        #[serde(rename = "192K")]
+        Audio192K = 1,
+        #[serde(rename = "320K")]
+        Audio320K = 2,
+        #[serde(rename = "Lossless")]
+        AudioLossless = 3,
     }
 
     #[derive(Default, Debug, Clone, Copy, Hash, Eq, PartialEq, Serialize, Deserialize)]
@@ -366,6 +384,16 @@ pub mod v1 {
         pub completed: bool,
     }
 
+    #[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct LyricTaskV1 {
+        pub selected: bool,
+        pub url: Option<String>,
+        pub no_lyric: bool,
+        pub skipped: bool,
+        pub completed: bool,
+    }
+
     #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
     #[serde(default)]
     pub struct DownloadProgressV1 {
@@ -395,6 +423,14 @@ pub mod v1 {
         pub cover_task: CoverTaskV1,
         pub nfo_task: NfoTaskV1,
         pub json_task: JsonTaskV1,
+        #[serde(default)]
+        pub lyric_task: LyricTaskV1,
+        #[serde(default)]
+        pub song_id: Option<i64>,
+        #[serde(default)]
+        pub audio_singer: Option<String>,
+        #[serde(default)]
+        pub audio_zone_quality: Option<AudioZoneQualityV1>,
         pub create_ts: u64,
         pub completed_ts: Option<u64>,
         pub is_drm: bool,

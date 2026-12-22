@@ -132,6 +132,26 @@ pub fn is_mp4_complete(file_path: &Path) -> eyre::Result<bool> {
     Ok(real_size == total_size && has_moov_box)
 }
 
+#[instrument(level = "error", skip_all, fields(file_path = ?file_path, expected_size = expected_size))]
+pub fn is_flac_complete(file_path: &Path, expected_size: u64) -> eyre::Result<bool> {
+    let mut file =
+        File::open(file_path).wrap_err(format!("打开文件`{}`失败", file_path.display()))?;
+    let real_size = file
+        .metadata()
+        .wrap_err(format!("获取文件`{}`元数据失败", file_path.display()))?
+        .len();
+    if real_size < 4 {
+        return Ok(false);
+    }
+    if expected_size > 0 && real_size != expected_size {
+        return Ok(false);
+    }
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic)
+        .wrap_err(format!("读取FLAC文件魔数失败: `{}`", file_path.display()))?;
+    Ok(&magic == b"fLaC")
+}
+
 pub trait ToXml {
     fn to_xml(&self, cid: i64) -> eyre::Result<String>;
 }
@@ -189,4 +209,33 @@ pub fn get_ffmpeg_program() -> eyre::Result<PathBuf> {
         .join("com.lanyeeee.bilibili-video-downloader-ffmpeg");
 
     Ok(ffmpeg_program)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_flac_complete_validates_magic_and_expected_size_without_mp4_parser() {
+        let dir = std::env::temp_dir().join(format!("bvd-flac-check-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let valid_flac = dir.join("valid.flac");
+        std::fs::write(&valid_flac, b"fLaC\x00\x00\x00\x22payload").unwrap();
+        let len = std::fs::metadata(&valid_flac).unwrap().len();
+        assert!(is_flac_complete(&valid_flac, len).unwrap());
+        assert!(!is_flac_complete(&valid_flac, len + 10).unwrap());
+        assert!(!is_mp4_complete(&valid_flac).unwrap());
+
+        let bad_magic = dir.join("bad.flac");
+        std::fs::write(&bad_magic, b"\x00\x00\x00\x18ftypM4A ").unwrap();
+        let bad_len = std::fs::metadata(&bad_magic).unwrap().len();
+        assert!(!is_flac_complete(&bad_magic, bad_len).unwrap());
+
+        let too_short = dir.join("short.flac");
+        std::fs::write(&too_short, b"fLa").unwrap();
+        assert!(!is_flac_complete(&too_short, 3).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
