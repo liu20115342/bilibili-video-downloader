@@ -1105,15 +1105,34 @@ impl BiliClient {
     pub async fn get_audio_song_info(&self, sid: i64) -> eyre::Result<AudioSingleSearchResult> {
         let playing_url = "https://api.bilibili.com/audio/music-service-c/songs/playing";
         let params = json!({"song_id": sid});
-        let request = self
-            .api_client
-            .read()
-            .get(playing_url)
-            .query(&params)
-            .header("cookie", self.get_cookie());
+        let cookie = self.get_cookie();
+        let send_playing = || async {
+            let client = self.api_client.read().clone();
+            client
+                .get(playing_url)
+                .query(&params)
+                .header("cookie", cookie.clone())
+                .send()
+                .await
+        };
+
+        let http_resp = match send_playing().await {
+            Ok(resp) => resp,
+            Err(first_err) => {
+                tracing::warn!("调用 songs/playing 网络请求失败，重试一次: {first_err:#}");
+                match send_playing().await {
+                    Ok(resp) => resp,
+                    Err(retry_err) => {
+                        tracing::warn!(
+                            "调用 songs/playing 获取音频信息失败，尝试回退 web/song/info: {retry_err:#}"
+                        );
+                        return self.get_audio_song_web_info(sid).await;
+                    }
+                }
+            }
+        };
 
         let primary_result = async {
-            let http_resp = request.send().await?;
             let status = http_resp.status();
             let body = http_resp.text().await?;
             if status != StatusCode::OK {

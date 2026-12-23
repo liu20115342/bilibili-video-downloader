@@ -282,21 +282,25 @@ impl PluginManager {
             let output = match plugin_executor::execute_hook(runtime, &input).await {
                 Ok(output) => output,
                 Err(err) => {
-                    if is_audio_zone && is_legacy_audio_plugin_incompat_error(&err) {
-                        tracing::warn!(
-                            plugin_name = runtime.display_name(),
-                            "旧版插件不支持 EpisodeType::Audio 反序列化，已跳过该插件以保证音频下载任务正常执行: {err:#}"
-                        );
-                        continue;
-                    }
-                    match runtime.descriptor.failure_policy {
-                        bilibili_video_downloader_plugin_api::v1::PluginFailurePolicy::FailOpen => {
+                    match hook_exec_error_action(
+                        is_audio_zone,
+                        &err,
+                        runtime.descriptor.failure_policy,
+                    ) {
+                        HookExecErrorAction::SkipLegacyAudioPlugin => {
+                            tracing::warn!(
+                                plugin_name = runtime.display_name(),
+                                "旧版插件不支持 EpisodeType::Audio 反序列化，已跳过该插件以保证音频下载任务正常执行: {err:#}"
+                            );
+                            continue;
+                        }
+                        HookExecErrorAction::ContinueFailOpen => {
                             let err_title = "插件执行出错，按照 FailOpen 继续其他任务";
                             let message = err.to_message();
                             tracing::error!(err_title, message);
                             continue;
                         }
-                        bilibili_video_downloader_plugin_api::v1::PluginFailurePolicy::FailClosed => {
+                        HookExecErrorAction::AbortFailClosed => {
                             let err = err.wrap_err("插件执行出错，按照 FailClosed 中断任务");
                             return Err(err);
                         }
@@ -361,14 +365,42 @@ fn remove_runtime_by_path(
 }
 
 /// Detects deserialization errors returned by legacy V1 plugin dylibs compiled before
-/// `EpisodeTypeV1::Audio` was added (`rc=2` / `解析 hook 输入失败` / `unknown variant 'Audio'`).
+/// `EpisodeTypeV1::Audio` was added (`rc=2` / `解析 hook 输入失败` / `unknown variant `Audio``).
 /// Only this specific incompatibility is skipped; every other rc=2 parse failure follows
 /// the plugin's own FailOpen / FailClosed policy.
 pub(crate) fn is_legacy_audio_plugin_incompat_error(err: &eyre::Report) -> bool {
     let msg = format!("{err:#}");
     let is_input_parse_rc2 = msg.contains("code=2") && msg.contains("解析 hook 输入失败");
-    let is_unknown_audio_variant = msg.contains("unknown variant") && msg.contains("Audio");
+    // Match the rejected variant itself. A bare `Audio` substring would also hit
+    // `AudioOnly` and expected-lists such as `Normal`, `Bangumi`, `Cheese`, `Audio`.
+    let is_unknown_audio_variant =
+        msg.contains("unknown variant `Audio`") || msg.contains("unknown variant 'Audio'");
     is_input_parse_rc2 && is_unknown_audio_variant
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HookExecErrorAction {
+    SkipLegacyAudioPlugin,
+    ContinueFailOpen,
+    AbortFailClosed,
+}
+
+pub(crate) fn hook_exec_error_action(
+    is_audio_zone: bool,
+    err: &eyre::Report,
+    policy: bilibili_video_downloader_plugin_api::v1::PluginFailurePolicy,
+) -> HookExecErrorAction {
+    if is_audio_zone && is_legacy_audio_plugin_incompat_error(err) {
+        return HookExecErrorAction::SkipLegacyAudioPlugin;
+    }
+    match policy {
+        bilibili_video_downloader_plugin_api::v1::PluginFailurePolicy::FailOpen => {
+            HookExecErrorAction::ContinueFailOpen
+        }
+        bilibili_video_downloader_plugin_api::v1::PluginFailurePolicy::FailClosed => {
+            HookExecErrorAction::AbortFailClosed
+        }
+    }
 }
 
 #[cfg(test)]
@@ -428,5 +460,58 @@ mod tests {
         assert!(!is_legacy_audio_plugin_incompat_error(
             &unknown_without_audio
         ));
+    }
+
+    #[test]
+    fn unknown_variant_audio_is_skipped_as_legacy() {
+        let err = eyre!(
+            "插件返回错误码: code=2, detail=解析 hook 输入失败: unknown variant `Audio`, expected one of `Normal`, `Bangumi`, `Cheese`"
+        );
+        assert!(is_legacy_audio_plugin_incompat_error(&err));
+        assert_eq!(
+            hook_exec_error_action(
+                true,
+                &err,
+                bilibili_video_downloader_plugin_api::v1::PluginFailurePolicy::FailClosed
+            ),
+            HookExecErrorAction::SkipLegacyAudioPlugin
+        );
+
+        let single_quote_err = eyre!(
+            "插件返回错误码: code=2, detail=解析 hook 输入失败: unknown variant 'Audio', expected one of `Normal`, `Bangumi`, `Cheese`"
+        );
+        assert!(is_legacy_audio_plugin_incompat_error(&single_quote_err));
+    }
+
+    #[test]
+    fn unknown_variant_foo_with_audio_in_expected_list_fail_closed_blocks_task() {
+        let err = eyre!(
+            "插件返回错误码: code=2, detail=解析 hook 输入失败: unknown variant `Foo`, expected one of `Normal`, `Bangumi`, `Cheese`, `Audio`"
+        );
+        assert!(!is_legacy_audio_plugin_incompat_error(&err));
+        assert_eq!(
+            hook_exec_error_action(
+                true,
+                &err,
+                bilibili_video_downloader_plugin_api::v1::PluginFailurePolicy::FailClosed
+            ),
+            HookExecErrorAction::AbortFailClosed
+        );
+    }
+
+    #[test]
+    fn unknown_variant_audio_only_is_not_skipped_as_legacy() {
+        let err = eyre!(
+            "插件返回错误码: code=2, detail=解析 hook 输入失败: unknown variant `AudioOnly`, expected one of `Normal`, `Bangumi`, `Cheese`, `Audio`"
+        );
+        assert!(!is_legacy_audio_plugin_incompat_error(&err));
+        assert_eq!(
+            hook_exec_error_action(
+                true,
+                &err,
+                bilibili_video_downloader_plugin_api::v1::PluginFailurePolicy::FailClosed
+            ),
+            HookExecErrorAction::AbortFailClosed
+        );
     }
 }
