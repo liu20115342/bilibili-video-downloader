@@ -76,6 +76,7 @@ export function normalizeConfig(config: Config): Config {
     audio_mp3_bitrate: config.audio_mp3_bitrate ?? 'K320',
     audio_embed_metadata: config.audio_embed_metadata ?? true,
     audio_embed_cover: config.audio_embed_cover ?? true,
+    download_lyric: config.download_lyric ?? true,
     audio_only_extra: {
       ...DEFAULT_AUDIO_ONLY_EXTRA,
       ...(config.audio_only_extra ?? {}),
@@ -93,9 +94,13 @@ export function isAudioOnlyMode(config: Config | undefined): boolean {
 }
 
 export function isAudioOnlyTask(progress: {
+  episode_type?: string
   video_task?: { selected?: boolean }
   audio_task?: { selected?: boolean }
 }): boolean {
+  if (progress.episode_type === 'Audio') {
+    return true
+  }
   return progress.video_task?.selected === false && progress.audio_task?.selected === true
 }
 
@@ -208,6 +213,16 @@ export function normalizeDownloadProgress<T extends DownloadProgress>(progress: 
     fail_reason: progress.fail_reason ?? null,
     notices: progress.notices ?? [],
     fav_title: progress.fav_title ?? null,
+    lyric_task: {
+      selected: progress.lyric_task?.selected ?? false,
+      url: progress.lyric_task?.url ?? null,
+      no_lyric: progress.lyric_task?.no_lyric ?? false,
+      skipped: progress.lyric_task?.skipped ?? false,
+      completed: progress.lyric_task?.completed ?? true,
+    },
+    song_id: progress.song_id ?? null,
+    audio_singer: progress.audio_singer ?? null,
+    audio_zone_quality: progress.audio_zone_quality ?? null,
   }
 }
 

@@ -10,6 +10,7 @@ import {
   GetFavInfoParams,
   GetNormalInfoParams,
   GetUserVideoInfoParams,
+  SearchInputType,
   SearchParams,
   SearchResult,
 } from '../../bindings.ts'
@@ -17,13 +18,15 @@ import NormalSeasonPanel from './components/NormalSeasonPanel.vue'
 import NormalSinglePanel from './components/NormalSinglePanel.vue'
 import BangumiPanel from './components/BangumiPanel.vue'
 import CheesePanel from './components/CheesePanel.vue'
+import AudioSinglePanel from './components/AudioSinglePanel.vue'
+import AudioMenuPanel from './components/AudioMenuPanel.vue'
 import { extractBvid, extractAid, extractEpId, extractSeasonId, extractUid, extractMediaListId } from '../../utils.tsx'
 import { useStore } from '../../store.ts'
 import UserVideoPanel from './components/UserVideoPanel.vue'
 import FavPanel from '../FavPane/components/FavPanel.vue'
 import DownloadModeSwitch from '../../components/DownloadModeSwitch.vue'
 
-export type SearchType = 'Auto' | 'Normal' | 'Bangumi' | 'Cheese' | 'UserVideo' | 'Fav'
+export type SearchType = 'Auto' | 'Normal' | 'Bangumi' | 'Cheese' | 'UserVideo' | 'Fav' | 'AudioSingle' | 'AudioMenu'
 
 const searchTypeOptions: SelectProps['options'] = [
   { label: '自动', value: 'Auto' },
@@ -32,6 +35,8 @@ const searchTypeOptions: SelectProps['options'] = [
   { label: '课程', value: 'Cheese' },
   { label: 'UP投稿', value: 'UserVideo' },
   { label: '收藏夹', value: 'Fav' },
+  { label: '单曲（au）', value: 'AudioSingle' },
+  { label: '歌单（am）', value: 'AudioMenu' },
 ]
 
 const store = useStore()
@@ -54,8 +59,12 @@ const searchLabel = computed(() => {
     return '个人空间链接 / uid...'
   } else if (searchTypeSelected.value === 'Fav') {
     return '收藏夹链接 / fid...'
+  } else if (searchTypeSelected.value === 'AudioSingle') {
+    return '链接 / au...'
+  } else if (searchTypeSelected.value === 'AudioMenu') {
+    return '链接 / am...'
   }
-  return '链接 / av... / BV... / ep... / ss... / uid... / fid...'
+  return '链接 / av... / BV... / ep... / ss... / au... / am... / uid... / fid...'
 })
 
 async function search(input: string, searchType: SearchType) {
@@ -82,13 +91,40 @@ async function search(input: string, searchType: SearchType) {
     await searchUserVideo(input, isUrl)
   } else if (searchType === 'Fav') {
     await searchFav(input, isUrl)
+  } else if (searchType === 'AudioSingle' || searchType === 'AudioMenu') {
+    await searchByParse(input, searchType)
   } else {
     message.error('未知的搜索类型')
   }
   searching.value = false
 }
 
+async function applySearchResult(params: SearchParams) {
+  const result = await commands.search(params)
+  if (result.status === 'error') {
+    console.error(result.error)
+    message.error(result.error.message)
+    return
+  }
+  searchResult.value = result.data
+}
+
+async function searchByParse(input: string, searchType: SearchInputType) {
+  const parsed = await commands.parseSearchInput(input, searchType)
+  if (parsed.status === 'error') {
+    message.error(parsed.error.message)
+    return
+  }
+  await applySearchResult(parsed.data)
+}
+
 async function searchAuto(input: string, isUrl: boolean) {
+  const parsed = await commands.parseSearchInput(input, 'Auto')
+  if (parsed.status === 'ok') {
+    await applySearchResult(parsed.data)
+    return
+  }
+
   let params: SearchParams | undefined
 
   if (isUrl) {
@@ -142,16 +178,14 @@ async function searchAuto(input: string, isUrl: boolean) {
   }
 
   if (params === undefined) {
-    message.error('解析输入失败，请输入正确的链接或ID(如 av... / BV... / ep... / ss... / uid...)')
+    message.error(
+      parsed.error.message ||
+        '解析输入失败，请输入正确的链接或ID(如 av... / BV... / ep... / ss... / au... / am... / uid...)',
+    )
     return
   }
 
-  const result = await commands.search(params)
-  if (result.status === 'error') {
-    console.error(result.error)
-    return
-  }
-  searchResult.value = result.data
+  await applySearchResult(params)
 }
 
 async function searchNormal(input: string, isUrl: boolean) {
@@ -179,12 +213,7 @@ async function searchNormal(input: string, isUrl: boolean) {
     return
   }
 
-  const result = await commands.search({ Normal: params })
-  if (result.status === 'error') {
-    console.error(result.error)
-    return
-  }
-  searchResult.value = result.data
+  await applySearchResult({ Normal: params })
 }
 
 async function searchBangumi(input: string, isUrl: boolean) {
@@ -215,12 +244,7 @@ async function searchBangumi(input: string, isUrl: boolean) {
     return
   }
 
-  const result = await commands.search({ Bangumi: params })
-  if (result.status === 'error') {
-    console.error(result.error)
-    return
-  }
-  searchResult.value = result.data
+  await applySearchResult({ Bangumi: params })
 }
 
 async function searchCheese(input: string, isUrl: boolean) {
@@ -251,12 +275,7 @@ async function searchCheese(input: string, isUrl: boolean) {
     return
   }
 
-  const result = await commands.search({ Cheese: params })
-  if (result.status === 'error') {
-    console.error(result.error)
-    return
-  }
-  searchResult.value = result.data
+  await applySearchResult({ Cheese: params })
 }
 
 async function searchUserVideo(input: string, isUrl: boolean) {
@@ -284,12 +303,7 @@ async function searchUserVideo(input: string, isUrl: boolean) {
     return
   }
 
-  const result = await commands.search({ UserVideo: params })
-  if (result.status === 'error') {
-    console.error(result.error)
-    return
-  }
-  searchResult.value = result.data
+  await applySearchResult({ UserVideo: params })
 }
 
 async function searchFav(input: string, isUrl: boolean) {
@@ -317,12 +331,7 @@ async function searchFav(input: string, isUrl: boolean) {
     return
   }
 
-  const result = await commands.search({ Fav: params })
-  if (result.status === 'error') {
-    console.error(result.error)
-    return
-  }
-  searchResult.value = result.data
+  await applySearchResult({ Fav: params })
 }
 
 defineExpose({ search })
@@ -359,7 +368,10 @@ defineExpose({ search })
       </n-input-group>
       <DownloadModeSwitch />
     </div>
-    <div class="overflow-auto h-full" v-if="searchResult !== undefined">
+    <div
+      class="h-full"
+      :class="'AudioMenu' in searchResult ? 'overflow-hidden' : 'overflow-auto'"
+      v-if="searchResult !== undefined">
       <NormalSeasonPanel
         v-if="'Normal' in searchResult && searchResult.Normal.ugc_season !== null"
         :normal-result="searchResult.Normal"
@@ -369,6 +381,8 @@ defineExpose({ search })
       <CheesePanel v-else-if="'Cheese' in searchResult" :cheese-result="searchResult.Cheese" />
       <UserVideoPanel v-else-if="'UserVideo' in searchResult" v-model:user-video-result="searchResult.UserVideo" />
       <FavPanel v-else-if="'Fav' in searchResult" :fav-info="searchResult.Fav" :show-mode-switch="false" />
+      <AudioSinglePanel v-else-if="'AudioSingle' in searchResult" :result="searchResult.AudioSingle" />
+      <AudioMenuPanel v-else-if="'AudioMenu' in searchResult" :result="searchResult.AudioMenu" />
     </div>
   </div>
 </template>

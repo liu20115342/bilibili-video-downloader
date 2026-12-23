@@ -181,7 +181,37 @@ export function useEpisodeSelection() {
   }
 }
 
-export function playTaskToQueueAnimation(from: Element, to: Element) {
+export function useStringKeySelection() {
+  const selectedIds = ref<Set<string>>(new Set())
+
+  function extractIds(elements: Element[]): string[] {
+    return elements.map((element) => element.getAttribute('data-key')).filter((id): id is string => Boolean(id))
+  }
+
+  function updateSelectedIds({
+    store: {
+      changed: { added, removed },
+    },
+  }: SelectionEvent) {
+    extractIds(added).forEach((id) => selectedIds.value.add(id))
+    extractIds(removed).forEach((id) => selectedIds.value.delete(id))
+  }
+
+  function unselectAll({ event, selection }: SelectionEvent) {
+    if (!event?.ctrlKey && !event?.metaKey) {
+      selection.clearSelection()
+      selectedIds.value.clear()
+    }
+  }
+
+  return {
+    selectedIds,
+    updateSelectedIds,
+    unselectAll,
+  }
+}
+
+export function playTaskToQueueAnimation(from: Element, to: Element, audioOnly?: boolean) {
   const startRect = from.getBoundingClientRect()
   const endRect = to.getBoundingClientRect()
 
@@ -194,7 +224,7 @@ export function playTaskToQueueAnimation(from: Element, to: Element) {
     startY: startRect.top + startRect.height / 2,
     endX: endRect.left + endRect.width / 2,
     endY: endRect.top + endRect.height / 2,
-    audioOnly: isAudioOnlyMode(store.config),
+    audioOnly: audioOnly ?? isAudioOnlyMode(store.config),
     onAnimationEnd: () => {
       render(null, container)
       document.body.removeChild(container)

@@ -28,6 +28,14 @@ import {
   resolveTaskOutputFilename,
   retainedAudioFilename,
 } from '../../../downloadMode.ts'
+import {
+  getAudioZoneFailDetailText,
+  getAudioZoneFailProgressText,
+  getAudioZoneQualityLabel,
+  getVipQualityFallbackLabel,
+  getVipQualityFallbackTooltip,
+  isAudioZoneTask,
+} from '../../../audioZone.ts'
 
 const dialog = useDialog()
 const message = useMessage()
@@ -41,7 +49,9 @@ const props = defineProps<{
 const selectedIds = defineModel<Set<string>>('selectedIds', { required: true })
 
 const audioOnly = computed(() => isAudioOnlyTask(props.p))
+const audioZone = computed(() => isAudioZoneTask(props.p))
 const audioProcessTask = computed(() => props.p.audio_process_task)
+const lyricTask = computed(() => props.p.lyric_task)
 const notices = computed(() => props.p.notices ?? [])
 const failReason = computed(() => props.p.fail_reason ?? null)
 
@@ -98,6 +108,15 @@ const colorClass = computed<string>(() => {
 })
 
 const audioTagText = computed(() => {
+  if (audioZone.value) {
+    const sourceName = getAudioZoneQualityLabel(props.p.audio_zone_quality)
+    const outputFormat = audioProcessTask.value?.actual_output_format ?? audioProcessTask.value?.output_format
+    if (outputFormat === 'Mp3' || outputFormat === 'Flac') {
+      return `音频(${sourceName} → ${getAudioOutputShortLabel(outputFormat, audioProcessTask.value?.mp3_bitrate)})`
+    }
+    return `音频(${sourceName})`
+  }
+
   const qualityName = getAudioQualityName(props.p.audio_task.audio_quality)
   if (!audioOnly.value) {
     return `音频(${qualityName})`
@@ -136,6 +155,10 @@ const failProgressText = computed(() => {
     const format = audioProcessTask.value?.output_format === 'Flac' ? 'FLAC' : 'MP3'
     return `下载失败 · 转码 ${format} 失败`
   }
+  const audioZoneText = getAudioZoneFailProgressText(reason)
+  if (audioZoneText !== null) {
+    return audioZoneText
+  }
   return '下载失败'
 })
 
@@ -157,6 +180,9 @@ function getFailDetailText(reason: TaskFailReason): string {
   if (reason.type === 'TranscodeFailed') {
     return `已保留原始音频 ${retainedAudioFilename(reason.retained_filename)}。原因：${reason.detail}`
   }
+  if (reason.type === 'AudioOfflined' || reason.type === 'AudioUnplayable') {
+    return getAudioZoneFailDetailText(reason, props.p.song_id) ?? ''
+  }
   if (reason.detail.trim() === '') {
     return '未知错误，可以双击任务卡片或右键「继续」重试，多次失败请查看日志。'
   }
@@ -167,6 +193,10 @@ function getNoticeLabel(notice: TaskNotice): string {
   if (notice.type === 'QualityFallback') {
     return `已改用 ${getAudioQualityTagName(notice.actual)}`
   }
+  const vipLabel = getVipQualityFallbackLabel(notice)
+  if (vipLabel !== null) {
+    return `ⓘ ${vipLabel}`
+  }
   return 'ⓘ'
 }
 
@@ -174,7 +204,14 @@ function getNoticeTooltip(notice: TaskNotice): string {
   if (notice.type === 'DolbyKeptOriginal') {
     return '杜比全景声转码会丢失环绕声，已保留原始格式（.m4a）。'
   }
-  return `指定的音质不可用，已按优先级改用 ${getAudioQualityTagName(notice.actual)}。`
+  const vipTooltip = getVipQualityFallbackTooltip(notice)
+  if (vipTooltip !== null) {
+    return vipTooltip
+  }
+  if (notice.type === 'QualityFallback') {
+    return `指定的音质不可用，已按优先级改用 ${getAudioQualityTagName(notice.actual)}。`
+  }
+  return ''
 }
 
 async function revealTaskOutput() {
@@ -214,6 +251,8 @@ const href = computed<string>(() => {
     return `https://www.bilibili.com/bangumi/play/ep${props.p.ep_id}`
   } else if (props.p.episode_type === 'Cheese') {
     return `https://www.bilibili.com/cheese/play/ep${props.p.ep_id}`
+  } else if (props.p.episode_type === 'Audio' && props.p.song_id !== null) {
+    return `https://www.bilibili.com/audio/au${props.p.song_id}`
   }
   return 'https://www.bilibili.com/'
 })
@@ -232,6 +271,8 @@ function handleSearchClick() {
     searchPaneRef?.value?.search(`ep${props.p.ep_id}`, 'Bangumi')
   } else if (props.p.episode_type === 'Cheese' && props.p.ep_id !== null) {
     searchPaneRef?.value?.search(`ep${props.p.ep_id}`, 'Cheese')
+  } else if (props.p.episode_type === 'Audio' && props.p.song_id !== null) {
+    searchPaneRef?.value?.search(`au${props.p.song_id}`, 'AudioSingle')
   }
 }
 
@@ -343,35 +384,43 @@ function handleModifyClick() {
             </ColorfulTag>
           </template>
 
-          <ColorfulTag v-if="p.danmaku_task.xml_selected" color="green">
+          <ColorfulTag v-if="audioZone && lyricTask?.no_lyric" color="gray">无歌词</ColorfulTag>
+          <ColorfulTag v-else-if="audioZone && lyricTask?.selected" color="amber">
+            <span :class="{ 'text-gray': lyricTask?.skipped }">
+              <span>歌词</span>
+              <span v-if="lyricTask?.skipped">(跳过)</span>
+            </span>
+          </ColorfulTag>
+
+          <ColorfulTag v-if="!audioZone && p.danmaku_task.xml_selected" color="green">
             <span :class="{ 'text-gray': p.danmaku_task.skipped }">
               <span>xml弹幕</span>
               <span v-if="p.danmaku_task.skipped">(跳过)</span>
             </span>
           </ColorfulTag>
-          <ColorfulTag v-if="p.danmaku_task.ass_selected" color="green">
+          <ColorfulTag v-if="!audioZone && p.danmaku_task.ass_selected" color="green">
             <span :class="{ 'text-gray': p.danmaku_task.skipped }">
               <span>ass弹幕</span>
               <span v-if="p.danmaku_task.skipped">(跳过)</span>
             </span>
           </ColorfulTag>
-          <ColorfulTag v-if="p.danmaku_task.json_selected" color="green">
+          <ColorfulTag v-if="!audioZone && p.danmaku_task.json_selected" color="green">
             <span :class="{ 'text-gray': p.danmaku_task.skipped }">
               <span>json弹幕</span>
               <span v-if="p.danmaku_task.skipped">(跳过)</span>
             </span>
           </ColorfulTag>
 
-          <ColorfulTag v-if="p.subtitle_task.selected" color="amber">字幕</ColorfulTag>
-          <ColorfulTag v-if="p.cover_task.selected" color="amber">封面</ColorfulTag>
+          <ColorfulTag v-if="!audioZone && p.subtitle_task.selected" color="amber">字幕</ColorfulTag>
+          <ColorfulTag v-if="!audioZone && p.cover_task.selected" color="amber">封面</ColorfulTag>
 
-          <ColorfulTag v-if="p.nfo_task.selected" color="rose">
+          <ColorfulTag v-if="!audioZone && p.nfo_task.selected" color="rose">
             <span :class="{ 'text-gray': p.nfo_task.skipped }">
               <span>nfo刮削</span>
               <span v-if="p.nfo_task.skipped">(跳过)</span>
             </span>
           </ColorfulTag>
-          <ColorfulTag v-if="p.json_task.selected" color="rose">json刮削</ColorfulTag>
+          <ColorfulTag v-if="!audioZone && p.json_task.selected" color="rose">json刮削</ColorfulTag>
         </div>
       </div>
     </div>

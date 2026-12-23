@@ -28,6 +28,7 @@ function applyProgressIndicators(progressData: ProgressData) {
   const coverTask = progressData.cover_task
   const nfoTask = progressData.nfo_task
   const jsonTask = progressData.json_task
+  const lyricTask = progressData.lyric_task
   const audioOnly = isAudioOnlyTask(progressData)
 
   const danmakuSelected = danmakuTask.xml_selected || danmakuTask.ass_selected || danmakuTask.json_selected
@@ -108,6 +109,9 @@ function applyProgressIndicators(progressData: ProgressData) {
   } else if (jsonTask.selected && !jsonTask.completed) {
     progressData.percentage = 100
     progressData.taskIndicator = 'json刮削'
+  } else if (lyricTask?.selected && !lyricTask.completed && !lyricTask.skipped) {
+    progressData.percentage = 100
+    progressData.taskIndicator = '歌词'
   }
 }
 

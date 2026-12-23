@@ -1,14 +1,16 @@
-<script setup lang="ts">
-import { computed, inject, onMounted, ref, useTemplateRef, watch } from 'vue'
+<script setup lang="tsx">
+import { computed, inject, nextTick, onMounted, ref, useTemplateRef, watch } from 'vue'
 import { commands, FavFolders, Folder, FavInfo, MediaInFav } from '../../../bindings.ts'
 import { PartialSelectionOptions, SelectionArea } from '@viselect/vue'
-import { useEpisodeDropdown, useEpisodeSelection } from '../../../utils.tsx'
-import { NButton, NDropdown, NPagination, NSelect, SelectOption } from 'naive-ui'
+import { useStringKeySelection } from '../../../utils.tsx'
+import { DropdownOption, NButton, NDropdown, NIcon, NPagination, NSelect, SelectOption } from 'naive-ui'
+import { PhCheck, PhChecks, PhMusicNotes, PhVideo, PhX } from '@phosphor-icons/vue'
 import { searchPaneRefKey } from '../../../injection_keys.ts'
 import FavCard from './FavCard.vue'
 import DownloadModeSwitch from '../../../components/DownloadModeSwitch.vue'
 import { useStore } from '../../../store.ts'
-import { getBatchDownloadLabel, isAudioOnlyMode } from '../../../downloadMode.ts'
+import { isAudioOnlyMode } from '../../../downloadMode.ts'
+import { favMediaKey } from '../../../audioZone.ts'
 
 const favInfo = defineModel<FavInfo>('favInfo', { required: true })
 const props = withDefaults(
@@ -21,7 +23,6 @@ const props = withDefaults(
 )
 
 const store = useStore()
-const batchDownloadLabel = computed(() => getBatchDownloadLabel(isAudioOnlyMode(store.config)))
 
 const searchPaneRef = inject(searchPaneRefKey)
 
@@ -79,10 +80,16 @@ async function getFav(page: number) {
   favInfo.value = result.data
 }
 
+function isSelectableMedia(media: MediaInFav): boolean {
+  return media.attr === 0 && (media.type === 2 || media.type === 12)
+}
+
+const selectableMedias = computed(() => favInfo.value.medias?.filter((media) => isSelectableMedia(media)) ?? [])
+
 const favCardRefs = useTemplateRef<InstanceType<typeof FavCard>[]>('favCardRefs')
-const favCardRefsMap = computed<Map<number, InstanceType<typeof FavCard>>>(() => {
-  const map = new Map<number, InstanceType<typeof FavCard>>()
-  favCardRefs.value?.forEach((card) => map.set(card.media.id, card))
+const favCardRefsMap = computed<Map<string, InstanceType<typeof FavCard>>>(() => {
+  const map = new Map<string, InstanceType<typeof FavCard>>()
+  favCardRefs.value?.forEach((card) => map.set(favMediaKey(card.media), card))
   return map
 })
 
@@ -92,8 +99,8 @@ const selectionOptions: PartialSelectionOptions = {
   boundaries: '.fav-panel-selection-container',
 }
 const selectionAreaRef = useTemplateRef('selectionAreaRef')
-const { selectedIds, updateSelectedIds, unselectAll } = useEpisodeSelection()
-const checkedIds = ref<Set<number>>(new Set())
+const { selectedIds, updateSelectedIds, unselectAll } = useStringKeySelection()
+const checkedIds = ref<Set<string>>(new Set())
 
 watch(favInfo, async () => {
   selectedIds.value.clear()
@@ -102,76 +109,184 @@ watch(favInfo, async () => {
   selectionAreaRef.value?.$el.scrollTo({ top: 0, behavior: 'instant' })
 })
 
-const { dropdownX, dropdownY, dropdownShowing, dropdownOptions, showDropdown } = useEpisodeDropdown(
-  () => {
-    selectedIds.value.forEach((aid) => checkedIds.value.add(aid))
-    dropdownShowing.value = false
+const checkedMedias = computed(() => selectableMedias.value.filter((media) => checkedIds.value.has(favMediaKey(media))))
+const checkedVideoCount = computed(() => checkedMedias.value.filter((media) => media.type === 2).length)
+const checkedMusicCount = computed(() => checkedMedias.value.filter((media) => media.type === 12).length)
+
+const batchDownloadLabel = computed(() => {
+  const videoCount = checkedVideoCount.value
+  const musicCount = checkedMusicCount.value
+  const totalCount = videoCount + musicCount
+
+  if (isAudioOnlyMode(store.config)) {
+    return `下载勾选音频（${totalCount}）`
+  }
+  if (videoCount > 0 && musicCount > 0) {
+    return `下载勾选（${videoCount} 视频 + ${musicCount} 音频）`
+  }
+  if (musicCount > 0) {
+    return `下载勾选音频（${musicCount}）`
+  }
+  if (videoCount > 0) {
+    return `下载勾选视频（${videoCount}）`
+  }
+  return '下载勾选视频'
+})
+
+const dropdownX = ref<number>(0)
+const dropdownY = ref<number>(0)
+const dropdownShowing = ref<boolean>(false)
+const dropdownOptions: DropdownOption[] = [
+  {
+    label: '勾选',
+    key: 'check',
+    icon: () => (
+      <NIcon size="20">
+        <PhCheck />
+      </NIcon>
+    ),
+    props: {
+      onClick: () => {
+        selectedIds.value.forEach((key) => checkedIds.value.add(key))
+        dropdownShowing.value = false
+      },
+    },
   },
-  () => {
-    selectedIds.value.forEach((aid) => checkedIds.value.delete(aid))
-    dropdownShowing.value = false
+  {
+    label: '取消勾选',
+    key: 'uncheck',
+    icon: () => (
+      <NIcon size="20">
+        <PhX />
+      </NIcon>
+    ),
+    props: {
+      onClick: () => {
+        selectedIds.value.forEach((key) => checkedIds.value.delete(key))
+        dropdownShowing.value = false
+      },
+    },
   },
-  () => {
-    favInfo.value.medias
-      ?.filter((media) => media.attr === 0 && media.type === 2)
-      .forEach((media) => selectedIds.value.add(media.id))
-    dropdownShowing.value = false
+  {
+    label: '全选',
+    key: 'select-all',
+    icon: () => (
+      <NIcon size="20">
+        <PhChecks />
+      </NIcon>
+    ),
+    props: {
+      onClick: () => {
+        selectableMedias.value.forEach((media) => checkedIds.value.add(favMediaKey(media)))
+        dropdownShowing.value = false
+      },
+    },
   },
-)
+  {
+    label: '只勾选音乐',
+    key: 'select-music',
+    icon: () => (
+      <NIcon size="20">
+        <PhMusicNotes />
+      </NIcon>
+    ),
+    props: {
+      onClick: () => {
+        checkedIds.value = new Set(
+          selectableMedias.value.filter((media) => media.type === 12).map((media) => favMediaKey(media)),
+        )
+        dropdownShowing.value = false
+      },
+    },
+  },
+  {
+    label: '只勾选视频',
+    key: 'select-video',
+    icon: () => (
+      <NIcon size="20">
+        <PhVideo />
+      </NIcon>
+    ),
+    props: {
+      onClick: () => {
+        checkedIds.value = new Set(
+          selectableMedias.value.filter((media) => media.type === 2).map((media) => favMediaKey(media)),
+        )
+        dropdownShowing.value = false
+      },
+    },
+  },
+]
+
+async function showDropdown(e: MouseEvent) {
+  dropdownShowing.value = false
+  await nextTick()
+  dropdownShowing.value = true
+  dropdownX.value = e.clientX
+  dropdownY.value = e.clientY
+}
 
 const { downloadEpisode, checkboxChecked, handleCheckboxClick, handleContextMenu } = useFavCard(
   async (media: MediaInFav) => {
-    await downloadNormalEpisode(media.id)
+    await downloadFavMedia(media)
   },
   (media: MediaInFav) => {
-    return checkedIds.value.has(media.id)
+    return checkedIds.value.has(favMediaKey(media))
   },
   (media: MediaInFav) => {
-    const checked = checkedIds.value.has(media.id)
-    if (checked) {
-      checkedIds.value.delete(media.id)
+    const key = favMediaKey(media)
+    if (checkedIds.value.has(key)) {
+      checkedIds.value.delete(key)
     } else {
-      checkedIds.value.add(media.id)
+      checkedIds.value.add(key)
     }
   },
   (media: MediaInFav) => {
-    if (selectedIds.value.has(media.id)) {
+    const key = favMediaKey(media)
+    if (selectedIds.value.has(key)) {
       return
     }
 
     selectedIds.value.clear()
-    selectedIds.value.add(media.id)
+    selectedIds.value.add(key)
     const selection = selectionAreaRef.value?.selection
     if (selection) {
       selection.clearSelection()
-      selection.select(`[data-key="${media.id}"]`)
+      selection.select(`[data-key="${key}"]`)
     }
   },
 )
 
-async function downloadNormalEpisode(aid: number) {
-  // 获取普通视频信息，用于创建下载任务
-  const result = await commands.getNormalInfo({ Aid: aid })
+async function downloadFavMedia(media: MediaInFav) {
+  if (media.type === 12) {
+    await commands.createAudioDownloadTasks({
+      Fav: {
+        fav_title: favInfo.value.info.title,
+        medias: [media],
+        audio_zone_quality: null,
+      },
+    })
+    return
+  }
+
+  const result = await commands.getNormalInfo({ Aid: media.id })
   if (result.status === 'error') {
     console.error(result.error)
     return
   }
-  // 创建下载任务
   await commands.createDownloadTasks({
     Normal: {
       info: result.data,
-      aid_cid_pairs: [[aid, null]],
+      aid_cid_pairs: [[media.id, null]],
       fav_title: favInfo.value.info.title,
     },
   })
 }
 
 async function downloadCheckedEpisodes() {
-  for (const aid of checkedIds.value) {
-    // 创建下载任务
-    await downloadNormalEpisode(aid)
-    // 播放下载动画
-    const card = favCardRefsMap.value.get(aid)
+  for (const media of checkedMedias.value) {
+    await downloadFavMedia(media)
+    const card = favCardRefsMap.value.get(favMediaKey(media))
     if (card !== undefined) {
       card.playDownloadAnimation()
     }
@@ -200,14 +315,29 @@ function useFavCard(
     <div class="fav-panel-selection-container flex flex-col flex-1 px-2 overflow-auto" @contextmenu="showDropdown">
       <div class="animate-pulse text-violet">左键拖动进行框选，右键打开菜单</div>
       <div class="flex flex-wrap gap-2">
-        <template v-for="media in favInfo.medias" :key="media.id">
+        <template v-for="media in favInfo.medias" :key="favMediaKey(media)">
           <FavCard
             v-if="media.attr === 0 && media.type === 2"
             ref="favCardRefs"
-            :data-key="media.id"
+            :data-key="favMediaKey(media)"
             :class="[
               'selectable border border-solid border-transparent',
-              selectedIds.has(media.id) ? 'selected shadow-md' : 'hover:bg-gray-1',
+              selectedIds.has(favMediaKey(media)) ? 'selected shadow-md' : 'hover:bg-gray-1',
+            ]"
+            :media="media"
+            :download-episode="downloadEpisode"
+            :checkbox-checked="checkboxChecked"
+            :handle-checkbox-click="handleCheckboxClick"
+            :handle-context-menu="handleContextMenu"
+            :search="searchPaneRef?.search" />
+
+          <FavCard
+            v-else-if="media.attr === 0 && media.type === 12"
+            ref="favCardRefs"
+            :data-key="favMediaKey(media)"
+            :class="[
+              'selectable border border-solid border-transparent',
+              selectedIds.has(favMediaKey(media)) ? 'selected shadow-md' : 'hover:bg-gray-1',
             ]"
             :media="media"
             :download-episode="downloadEpisode"

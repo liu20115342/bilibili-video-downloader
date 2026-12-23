@@ -91,6 +91,19 @@ async function updateAudioEmbedCover(value: boolean) {
     await store.endSilentConfigSave()
   }
 }
+
+async function updateDownloadLyric(value: boolean) {
+  if (store.config === undefined) {
+    return
+  }
+  store.beginSilentConfigSave()
+  try {
+    store.config.download_lyric = value
+    await store.saveConfig()
+  } finally {
+    await store.endSilentConfigSave()
+  }
+}
 </script>
 
 <template>
@@ -130,6 +143,10 @@ async function updateAudioEmbedCover(value: boolean) {
           <n-checkbox :checked="store.config.audio_embed_cover" @update:checked="updateAudioEmbedCover">
             嵌入封面
           </n-checkbox>
+          <n-checkbox :checked="store.config.download_lyric" @update:checked="updateDownloadLyric">
+            保存歌词（.lrc）
+          </n-checkbox>
+          <div class="text-gray text-12px">仅音频区歌曲</div>
         </div>
         <div class="text-gray text-12px">ⓘ 杜比全景声音源会保持原始格式</div>
       </div>

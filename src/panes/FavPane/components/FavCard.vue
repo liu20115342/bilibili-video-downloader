@@ -3,6 +3,7 @@ import { MediaInFav } from '../../../bindings.ts'
 import { PhDownloadSimple, PhGoogleChromeLogo, PhMagnifyingGlass, PhMusicNotes } from '@phosphor-icons/vue'
 import { useStore } from '../../../store.ts'
 import { getOneClickDownloadTitle, isAudioOnlyMode } from '../../../downloadMode.ts'
+import { getAudioZoneDownloadTitle } from '../../../audioZone.ts'
 import SimpleCheckbox from '../../../components/SimpleCheckbox.vue'
 import { ensureHttps, isElementInViewport, playTaskToQueueAnimation } from '../../../utils.tsx'
 import { computed, inject, useTemplateRef } from 'vue'
@@ -26,7 +27,14 @@ const rootDivRef = useTemplateRef('rootDivRef')
 const downloadButtonRef = useTemplateRef('downloadButtonRef')
 const store = useStore()
 const audioOnly = computed(() => isAudioOnlyMode(store.config))
-const downloadButtonTitle = computed(() => getOneClickDownloadTitle(store.config))
+const isMusic = computed(() => props.media.type === 12)
+const downloadButtonTitle = computed(() => {
+  if (isMusic.value) {
+    return getAudioZoneDownloadTitle(store.config, { includeOutputSummary: true })
+  }
+  return getOneClickDownloadTitle(store.config)
+})
+const showMusicIcon = computed(() => isMusic.value || audioOnly.value)
 
 const openInBrowserHref = computed<string | undefined>(() => {
   if (props.media.type === 2) {
@@ -40,9 +48,7 @@ const openInBrowserHref = computed<string | undefined>(() => {
 })
 
 const hint = computed<string | undefined>(() => {
-  if (props.media.type === 12) {
-    return '不支持音乐下载'
-  } else if (props.media.type === 24) {
+  if (props.media.type === 24) {
     return '下载请点击左下角放大镜按钮'
   }
   return undefined
@@ -67,8 +73,7 @@ function playDownloadAnimation() {
 
   if (from instanceof Element && to !== undefined && to !== null) {
     if (isElementInViewport(rootDivRef.value)) {
-      // 只有卡片在视口内才播放动画
-      playTaskToQueueAnimation(from, to)
+      playTaskToQueueAnimation(from, to, isMusic.value ? true : undefined)
     }
   }
 }
@@ -82,6 +87,8 @@ function searchInSearchPane() {
     props.search(props.media.bvid, 'Normal')
   } else if (props.media.type === 24) {
     props.search(`ep${props.media.id}`, 'Bangumi')
+  } else if (props.media.type === 12) {
+    props.search(`au${props.media.id}`, 'AudioSingle')
   }
 }
 
@@ -141,7 +148,7 @@ defineExpose({ playDownloadAnimation, media: props.media })
         class="ml-auto"
         :title="downloadButtonTitle"
         @click="handleDownloadClick">
-        <PhMusicNotes v-if="audioOnly" :size="24" />
+        <PhMusicNotes v-if="showMusicIcon" :size="24" />
         <PhDownloadSimple v-else :size="24" />
       </IconButton>
     </div>

@@ -74,6 +74,12 @@ function handleDownloadModeUpdate(value: string | number) {
       <n-checkbox class="w-22" v-model:checked="store.config.audio_embed_cover">嵌入封面</n-checkbox>
     </div>
 
+    <div class="flex gap-2 items-center">
+      <span class="w-15 font-bold">歌词</span>
+      <n-checkbox v-model:checked="store.config.download_lyric">保存歌词（.lrc）</n-checkbox>
+      <span class="text-gray text-12px">仅音频区歌曲</span>
+    </div>
+
     <div class="flex gap-2">
       <span class="w-15 font-bold">视频处理</span>
       <n-tooltip placement="top" trigger="hover">
@@ -206,6 +212,7 @@ function handleDownloadModeUpdate(value: string | number) {
           </ColorfulTag>
         </VueDraggable>
         <div class="text-gray text-12px mt-1">番剧和课程只有 64K～192K</div>
+        <div class="text-gray text-12px">音频区歌曲默认取最高可用音质</div>
       </div>
 
       <div :class="{ 'opacity-50 pointer-events-none': isAudioOnly }">
