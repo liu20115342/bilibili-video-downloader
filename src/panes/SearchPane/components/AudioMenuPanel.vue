@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import { computed, ref, useTemplateRef, watch } from 'vue'
 import { AudioMenuSearchResult, AudioSongInfo, commands } from '../../../bindings.ts'
-import { PartialSelectionOptions, SelectionArea } from '@viselect/vue'
+import { PartialSelectionOptions, SelectionArea, SelectionEvent } from '@viselect/vue'
 import { VList } from 'virtua/vue'
 import { NButton, NCollapseTransition, NDropdown, useMessage } from 'naive-ui'
 import { PhGoogleChromeLogo, PhMusicNotes } from '@phosphor-icons/vue'
 import { useStore } from '../../../store.ts'
-import { useEpisodeDropdown, useStringKeySelection, ensureHttps } from '../../../utils.tsx'
+import { useEpisodeDropdown, ensureHttps } from '../../../utils.tsx'
 import {
   formatAudioDuration,
+  getAudioSongSingerName,
   getAudioSongUnavailableStatus,
   getAudioZoneDownloadTitle,
   getAudioZoneQualityLabel,
@@ -26,7 +27,10 @@ const props = defineProps<{
 const store = useStore()
 const message = useMessage()
 const headerShowing = ref(true)
-const checkedIds = ref<Set<string>>(new Set())
+const selectedIds = ref<Set<number>>(new Set())
+const checkedIds = ref<Set<number>>(new Set())
+const dragSelecting = ref(false)
+const lastCheckedSid = ref<number | null>(null)
 
 const selectionOptions: PartialSelectionOptions = {
   selectables: '.selectable',
@@ -34,78 +38,228 @@ const selectionOptions: PartialSelectionOptions = {
   boundaries: '.audio-menu-panel-selection-container',
 }
 const selectionAreaRef = useTemplateRef('selectionAreaRef')
-const { selectedIds, updateSelectedIds, unselectAll } = useStringKeySelection()
+const listContainerRef = useTemplateRef('listContainerRef')
+const gestureSidByElement = new Map<Element, number>()
 
 const songs = computed<AudioSongInfo[]>(() => (props.result.status === 'Available' ? props.result.songs : []))
 const downloadableSongs = computed(() => songs.value.filter((song) => isAudioSongDownloadable(song)))
 const downloadableCount = computed(() => downloadableSongs.value.length)
 const selectedCount = computed(() => checkedIds.value.size)
-const downloadTitle = computed(() => getAudioZoneDownloadTitle(store.config, { includeOutputSummary: true }))
+const downloadTitle = computed(() =>
+  getAudioZoneDownloadTitle(store.config, { includeOutputSummary: true, lossless: 'unknown' }),
+)
 
 watch(
   () => props.result,
   () => {
     selectedIds.value.clear()
     checkedIds.value.clear()
+    lastCheckedSid.value = null
+    dragSelecting.value = false
+    gestureSidByElement.clear()
     selectionAreaRef.value?.selection?.clearSelection()
   },
 )
 
 const { dropdownX, dropdownY, dropdownShowing, dropdownOptions, showDropdown } = useEpisodeDropdown(
   () => {
-    selectedIds.value.forEach((id) => {
-      const song = songs.value.find((item) => String(item.sid) === id)
+    selectedIds.value.forEach((sid) => {
+      const song = songs.value.find((item) => item.sid === sid)
       if (song !== undefined && isAudioSongDownloadable(song)) {
-        checkedIds.value.add(id)
+        checkedIds.value.add(sid)
       }
     })
     dropdownShowing.value = false
   },
   () => {
-    selectedIds.value.forEach((id) => checkedIds.value.delete(id))
+    selectedIds.value.forEach((sid) => checkedIds.value.delete(sid))
     dropdownShowing.value = false
   },
   () => {
-    downloadableSongs.value.forEach((song) => checkedIds.value.add(String(song.sid)))
+    downloadableSongs.value.forEach((song) => checkedIds.value.add(song.sid))
     dropdownShowing.value = false
   },
 )
 
-function songKey(song: AudioSongInfo): string {
-  return String(song.sid)
+function clearViselectDomSelection() {
+  selectionAreaRef.value?.selection?.clearSelection()
+}
+
+function abortDragSelection(selection?: SelectionEvent['selection']) {
+  dragSelecting.value = false
+  gestureSidByElement.clear()
+  if (selection !== undefined) {
+    selection.clearSelection()
+    return
+  }
+  clearViselectDomSelection()
+}
+
+function readElementSid(element: Element): number | null {
+  const raw = element.getAttribute('data-sid') ?? element.getAttribute('data-key')
+  const sid = Number(raw)
+  if (!Number.isFinite(sid) || sid <= 0) {
+    return null
+  }
+  return sid
+}
+
+function parseVisibleSid(element: Element): number | null {
+  if (!element.classList.contains('selectable')) {
+    return null
+  }
+  const sid = readElementSid(element)
+  if (sid === null) {
+    return null
+  }
+  const song = songs.value.find((item) => item.sid === sid)
+  if (song === undefined || !isAudioSongDownloadable(song)) {
+    return null
+  }
+  const live = listContainerRef.value?.querySelector(`[data-sid="${sid}"]`)
+  if (live !== element) {
+    return null
+  }
+  return sid
+}
+
+function isRecycledSelectionElement(element: Element): boolean {
+  const recordedSid = gestureSidByElement.get(element)
+  if (recordedSid === undefined) {
+    return false
+  }
+  return readElementSid(element) !== recordedSid
+}
+
+function handleSelectionStart({ event, selection }: SelectionEvent) {
+  dragSelecting.value = true
+  gestureSidByElement.clear()
+  if (!event?.ctrlKey && !event?.metaKey) {
+    selection.clearSelection()
+    selectedIds.value.clear()
+    return
+  }
+
+  selection.getSelection().forEach((element) => {
+    const sid = parseVisibleSid(element)
+    if (sid !== null) {
+      gestureSidByElement.set(element, sid)
+    }
+  })
+}
+
+function handleSelectionMove({
+  selection,
+  store: {
+    selected,
+    changed: { added, removed },
+  },
+}: SelectionEvent) {
+  if (!dragSelecting.value) {
+    selection.clearSelection()
+    return
+  }
+
+  if ([...selected, ...added, ...removed].some((element) => isRecycledSelectionElement(element))) {
+    abortDragSelection(selection)
+    return
+  }
+
+  added.forEach((element) => {
+    const sid = parseVisibleSid(element)
+    if (sid !== null) {
+      gestureSidByElement.set(element, sid)
+      selectedIds.value.add(sid)
+    }
+  })
+  removed.forEach((element) => {
+    const recordedSid = gestureSidByElement.get(element)
+    const currentSid = readElementSid(element)
+    if (recordedSid !== undefined && currentSid === recordedSid) {
+      selectedIds.value.delete(recordedSid)
+      gestureSidByElement.delete(element)
+      return
+    }
+    const sid = parseVisibleSid(element)
+    if (sid !== null) {
+      selectedIds.value.delete(sid)
+    }
+  })
+}
+
+function handleSelectionStop() {
+  abortDragSelection()
+}
+
+function handleListScroll() {
+  abortDragSelection()
 }
 
 function checkboxChecked(song: AudioSongInfo): boolean {
-  return checkedIds.value.has(songKey(song))
+  return checkedIds.value.has(song.sid)
 }
 
-function handleCheckboxClick(song: AudioSongInfo) {
+function handleCheckboxClick(song: AudioSongInfo, event: MouseEvent) {
   if (!isAudioSongDownloadable(song)) {
     return
   }
-  const key = songKey(song)
-  if (checkedIds.value.has(key)) {
-    checkedIds.value.delete(key)
+
+  if (event.shiftKey && lastCheckedSid.value !== null) {
+    const startIndex = songs.value.findIndex((item) => item.sid === lastCheckedSid.value)
+    const endIndex = songs.value.findIndex((item) => item.sid === song.sid)
+    if (startIndex !== -1 && endIndex !== -1) {
+      const [from, to] = startIndex < endIndex ? [startIndex, endIndex] : [endIndex, startIndex]
+      for (let index = from; index <= to; index += 1) {
+        const rangeSong = songs.value[index]
+        if (isAudioSongDownloadable(rangeSong)) {
+          checkedIds.value.add(rangeSong.sid)
+        }
+      }
+      lastCheckedSid.value = song.sid
+      return
+    }
+  }
+
+  if (checkedIds.value.has(song.sid)) {
+    checkedIds.value.delete(song.sid)
   } else {
-    checkedIds.value.add(key)
+    checkedIds.value.add(song.sid)
   }
+  lastCheckedSid.value = song.sid
 }
 
-function handleContextMenu(song: AudioSongInfo) {
+function handleRowContextMenu(event: MouseEvent, song: AudioSongInfo) {
   if (!isAudioSongDownloadable(song)) {
+    event.preventDefault()
+    event.stopPropagation()
+    dropdownShowing.value = false
     return
   }
-  const key = songKey(song)
-  if (selectedIds.value.has(key)) {
+
+  if (selectedIds.value.has(song.sid)) {
     return
   }
   selectedIds.value.clear()
-  selectedIds.value.add(key)
-  const selection = selectionAreaRef.value?.selection
-  if (selection) {
-    selection.clearSelection()
-    selection.select(`[data-key="${key}"]`)
+  selectedIds.value.add(song.sid)
+  clearViselectDomSelection()
+}
+
+function handlePanelContextMenu(event: MouseEvent) {
+  const target = event.target
+  if (target instanceof Element) {
+    const row = target.closest('[data-sid]')
+    if (row !== null) {
+      const sid = Number(row.getAttribute('data-sid'))
+      const song = songs.value.find((item) => item.sid === sid)
+      if (song !== undefined && !isAudioSongDownloadable(song)) {
+        event.preventDefault()
+        event.stopPropagation()
+        dropdownShowing.value = false
+        return
+      }
+    }
   }
+  showDropdown(event)
 }
 
 function qualityLabel(song: AudioSongInfo): string {
@@ -141,7 +295,7 @@ async function downloadCheckedSongs() {
 
   const selectedSongs = songs.value
     .map((song, index) => ({ song, trackOrder: index + 1 }))
-    .filter(({ song }) => checkedIds.value.has(songKey(song)))
+    .filter(({ song }) => checkedIds.value.has(song.sid))
 
   const downloadable = selectedSongs.filter(({ song }) => isAudioSongDownloadable(song))
   const skipped = selectedSongs.length - downloadable.length
@@ -169,7 +323,12 @@ async function downloadCheckedSongs() {
 
 <template>
   <div v-if="result.status === 'Available'" class="flex flex-col h-full select-none">
-    <SelectionArea ref="selectionAreaRef" :options="selectionOptions" @move="updateSelectedIds" @start="unselectAll" />
+    <SelectionArea
+      ref="selectionAreaRef"
+      :options="selectionOptions"
+      @move="handleSelectionMove"
+      @start="handleSelectionStart"
+      @stop="handleSelectionStop" />
     <div class="px-2 pt-2">
       <div class="flex items-start gap-3 border border-solid border-gray-2 rounded-lg p-3">
         <img
@@ -212,24 +371,34 @@ async function downloadCheckedSongs() {
       </div>
     </div>
 
-    <div class="audio-menu-panel-selection-container flex-1 min-h-0 px-2" @contextmenu="showDropdown">
-      <VList class="h-full" :data="songs" #default="{ item, index }: { item: AudioSongInfo; index: number }">
+    <div
+      ref="listContainerRef"
+      class="audio-menu-panel-selection-container flex-1 min-h-0 px-2"
+      @contextmenu="handlePanelContextMenu">
+      <VList
+        class="h-full"
+        :data="songs"
+        @scroll="handleListScroll"
+        #default="{ item, index }: { item: AudioSongInfo; index: number }">
         <div
-          :data-key="songKey(item)"
+          :data-key="String(item.sid)"
+          :data-sid="String(item.sid)"
           class="grid grid-cols-[32px_40px_minmax(0,2fr)_minmax(0,1fr)_64px_88px_40px] gap-2 items-center px-2 py-1 rounded"
           :class="[
             isAudioSongDownloadable(item) ? 'selectable' : 'opacity-50',
-            selectedIds.has(songKey(item)) ? 'selected bg-[rgb(204,232,255)]' : 'hover:bg-gray-1',
+            selectedIds.has(item.sid) ? 'selected bg-[rgb(204,232,255)]' : 'hover:bg-gray-1',
           ]"
-          @contextmenu="handleContextMenu(item)">
+          @contextmenu="handleRowContextMenu($event, item)">
           <SimpleCheckbox
             size="small"
             :checked="checkboxChecked(item)"
-            :on-click="() => handleCheckboxClick(item)"
+            :on-click="(event) => handleCheckboxClick(item, event)"
             :class="{ 'pointer-events-none': !isAudioSongDownloadable(item) }" />
           <span class="text-gray">{{ String(index + 1).padStart(2, '0') }}</span>
           <span class="truncate" :title="item.title">{{ item.title }}</span>
-          <span class="truncate text-gray" :title="item.author">{{ item.author }}</span>
+          <span class="truncate text-gray" :title="getAudioSongSingerName(item)">
+            {{ getAudioSongSingerName(item) }}
+          </span>
           <span class="text-gray">{{ formatAudioDuration(item.duration) }}</span>
           <ColorfulTag :color="isAudioSongDownloadable(item) ? 'blue' : 'gray'">{{ qualityLabel(item) }}</ColorfulTag>
           <IconButton

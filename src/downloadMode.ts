@@ -106,6 +106,8 @@ export function isAudioOnlyTask(progress: {
 
 type TaskOutputProgress = {
   filename: string
+  episode_type?: string
+  audio_zone_quality?: string | null
   video_task?: { selected?: boolean }
   audio_task?: { selected?: boolean; audio_quality?: AudioQuality }
   audio_process_task?: {
@@ -113,6 +115,11 @@ type TaskOutputProgress = {
     output_format?: AudioOutputFormat | null
     output_filename?: string | null
   }
+}
+
+export type AudioOutputLabelOptions = {
+  audioZone?: boolean
+  lossless?: boolean | 'possible' | 'unknown'
 }
 
 export function inferTaskDownloadMode(progress: {
@@ -143,8 +150,18 @@ export function getMp3BitrateLabel(bitrate: AudioBitrate | null | undefined): st
 export function getAudioOutputShortLabel(
   format: AudioOutputFormat | null | undefined,
   bitrate: AudioBitrate | null | undefined,
+  options?: AudioOutputLabelOptions,
 ): string {
   if (format === 'Original') {
+    if (options?.audioZone) {
+      if (options.lossless === true) {
+        return '原始 FLAC'
+      }
+      if (options.lossless === false) {
+        return '原始 m4a'
+      }
+      return '原始格式'
+    }
     return '原始 m4a'
   }
   if (format === 'Flac') {
@@ -153,11 +170,17 @@ export function getAudioOutputShortLabel(
   return `MP3 ${getMp3BitrateLabel(bitrate)}`
 }
 
-export function getAudioOutputExtension(format: AudioOutputFormat | null | undefined): string {
+export function getAudioOutputExtension(
+  format: AudioOutputFormat | null | undefined,
+  options?: AudioOutputLabelOptions,
+): string {
   if (format === 'Flac') {
     return 'flac'
   }
   if (format === 'Original') {
+    if (options?.audioZone && options.lossless === true) {
+      return 'flac'
+    }
     return 'm4a'
   }
   return 'mp3'
@@ -244,7 +267,10 @@ export function resolveTaskOutputFilename(progress: TaskOutputProgress): string 
   if (isAudioOnlyTask(progress)) {
     const format =
       progress.audio_process_task?.actual_output_format ?? progress.audio_process_task?.output_format ?? 'Original'
-    const ext = progress.audio_task?.audio_quality === 'Dolby' ? 'm4a' : getAudioOutputExtension(format)
+    const audioZone = progress.episode_type === 'Audio'
+    const lossless = progress.audio_zone_quality === 'Lossless'
+    const ext =
+      progress.audio_task?.audio_quality === 'Dolby' ? 'm4a' : getAudioOutputExtension(format, { audioZone, lossless })
     return `${progress.filename}.${ext}`
   }
   return `${progress.filename}.mp4`

@@ -2,7 +2,7 @@
 const { size = 'medium' } = defineProps<{
   size?: 'small' | 'medium'
   checked: boolean
-  onClick: () => void
+  onClick: (event: MouseEvent) => void
 }>()
 </script>
 

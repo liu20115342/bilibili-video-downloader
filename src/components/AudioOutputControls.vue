@@ -11,15 +11,25 @@ const props = withDefaults(
     compact?: boolean
     dolbyLocked?: boolean
     disabled?: boolean
+    originalKind?: 'm4a' | 'flac' | 'generic'
   }>(),
   {
     compact: false,
     dolbyLocked: false,
     disabled: false,
+    originalKind: 'm4a',
   },
 )
 
-const originalLabel = computed(() => (props.compact ? '原始 m4a' : '原始 m4a（不转码，最快）'))
+const originalLabel = computed(() => {
+  if (props.originalKind === 'flac') {
+    return props.compact ? '原始 FLAC' : '原始格式（FLAC）'
+  }
+  if (props.originalKind === 'generic') {
+    return props.compact ? '原始格式' : '原始格式（不转码，最快）'
+  }
+  return props.compact ? '原始 m4a' : '原始 m4a（不转码，最快）'
+})
 const formatDisabled = computed(() => props.disabled || props.dolbyLocked)
 </script>
 

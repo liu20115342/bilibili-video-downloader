@@ -63,6 +63,15 @@ const showHiResMp3Hint = computed(() => {
   }
   return progressData.value.audio_task.audio_quality === 'HiRes'
 })
+const audioZoneOriginalKind = computed<'m4a' | 'flac' | 'generic'>(() => {
+  if (selectedAudioZoneQuality.value === 'Lossless') {
+    return 'flac'
+  }
+  if (selectedAudioZoneQuality.value === 'Unknown') {
+    return 'generic'
+  }
+  return 'm4a'
+})
 
 const videoFormatOptions = computed<VideoFormatOption[]>(() => {
   const priorityOption: VideoFormatOption = {
@@ -221,7 +230,7 @@ async function restartDownloadTask() {
     json_danmaku_selected: isAudioZone.value ? false : progressData.value.danmaku_task.json_selected,
     cover_task_selected: progressData.value.cover_task.selected,
     nfo_task_selected: isAudioZone.value ? false : progressData.value.nfo_task.selected,
-    json_task_selected: isAudioZone.value ? false : progressData.value.json_task.selected,
+    json_task_selected: progressData.value.json_task.selected,
 
     video_quality: progressData.value.video_task.video_quality,
     codec_type: progressData.value.video_task.codec_type,
@@ -293,6 +302,7 @@ function handleMp3BitrateUpdate(value: AudioBitrate) {
         <div class="flex flex-col gap-1">
           <AudioOutputControls
             compact
+            :original-kind="audioZoneOriginalKind"
             :output-format="progressData.audio_process_task.output_format"
             :mp3-bitrate="progressData.audio_process_task.mp3_bitrate"
             @update:output-format="handleOutputFormatUpdate"

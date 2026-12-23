@@ -79,8 +79,42 @@ export function formatAudioDuration(durationSec: number): string {
   return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
 }
 
-export function getAudioZoneOutputSummary(config: Config | undefined, hasLyric: boolean): string {
-  const output = getAudioOutputShortLabel(config?.audio_output_format, config?.audio_mp3_bitrate)
+export function getAudioSongSingerName(song: AudioSongInfo | null | undefined): string {
+  const author = song?.author?.trim() ?? ''
+  if (author !== '') {
+    return author
+  }
+  const uploader = song?.uname?.trim() ?? ''
+  if (uploader !== '') {
+    return uploader
+  }
+  return '未知'
+}
+
+export function getAudioZoneLosslessHint(
+  qualities: AudioSongQuality[] | null | undefined,
+  vip: boolean,
+): boolean | 'possible' | 'unknown' {
+  const highest = getHighestAudioZoneQuality(qualities)
+  if (highest === null) {
+    return 'unknown'
+  }
+  if (highest === 'Lossless') {
+    return vip ? true : 'possible'
+  }
+  const hasLossless = qualities?.some((item) => item.quality === 'Lossless') === true
+  return hasLossless ? 'possible' : false
+}
+
+export function getAudioZoneOutputSummary(
+  config: Config | undefined,
+  hasLyric: boolean,
+  lossless: boolean | 'possible' | 'unknown' = 'unknown',
+): string {
+  const output = getAudioOutputShortLabel(config?.audio_output_format, config?.audio_mp3_bitrate, {
+    audioZone: true,
+    lossless,
+  })
   if (config?.download_lyric !== false && hasLyric) {
     return `${output} + 歌词`
   }
@@ -89,10 +123,12 @@ export function getAudioZoneOutputSummary(config: Config | undefined, hasLyric: 
 
 export function getAudioZoneDownloadTitle(
   config: Config | undefined,
-  options?: { hasLyric?: boolean; includeOutputSummary?: boolean },
+  options?: { hasLyric?: boolean; includeOutputSummary?: boolean; lossless?: boolean | 'possible' | 'unknown' },
 ): string {
   const includeOutputSummary = options?.includeOutputSummary !== false
-  const summary = includeOutputSummary ? getAudioZoneOutputSummary(config, options?.hasLyric === true) : ''
+  const summary = includeOutputSummary
+    ? getAudioZoneOutputSummary(config, options?.hasLyric === true, options?.lossless ?? 'unknown')
+    : ''
   if (!isAudioOnlyMode(config)) {
     return summary === '' ? '音频区歌曲只下载音频' : `音频区歌曲只下载音频 · ${summary}`
   }

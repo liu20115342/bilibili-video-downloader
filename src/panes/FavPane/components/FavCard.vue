@@ -30,7 +30,7 @@ const audioOnly = computed(() => isAudioOnlyMode(store.config))
 const isMusic = computed(() => props.media.type === 12)
 const downloadButtonTitle = computed(() => {
   if (isMusic.value) {
-    return getAudioZoneDownloadTitle(store.config, { includeOutputSummary: true })
+    return getAudioZoneDownloadTitle(store.config, { includeOutputSummary: true, lossless: 'unknown' })
   }
   return getOneClickDownloadTitle(store.config)
 })

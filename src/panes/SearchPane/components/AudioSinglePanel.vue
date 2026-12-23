@@ -8,8 +8,10 @@ import { ensureHttps, isElementInViewport, playTaskToQueueAnimation } from '../.
 import { navDownloadButtonRefKey, searchPaneRefKey } from '../../../injection_keys.ts'
 import {
   formatAudioDuration,
+  getAudioSongSingerName,
   getAudioSongUnavailableStatus,
   getAudioZoneDownloadTitle,
+  getAudioZoneLosslessHint,
   getAudioZoneQualityLabel,
   isVipUser,
 } from '../../../audioZone.ts'
@@ -60,8 +62,13 @@ const downloadable = computed(() => props.result.status === 'Available' && unava
 const isVip = computed(() => isVipUser(store.userInfo?.vipStatus))
 const hasLyric = computed(() => song.value?.has_lyric === true)
 const downloadTitle = computed(() =>
-  getAudioZoneDownloadTitle(store.config, { hasLyric: hasLyric.value, includeOutputSummary: true }),
+  getAudioZoneDownloadTitle(store.config, {
+    hasLyric: hasLyric.value,
+    includeOutputSummary: true,
+    lossless: getAudioZoneLosslessHint(song.value?.qualities, isVip.value),
+  }),
 )
+const singerName = computed(() => getAudioSongSingerName(song.value))
 const browserHref = computed(() => `https://www.bilibili.com/audio/au${sid.value}`)
 const linkedBvid = computed(() => {
   const bvid = song.value?.bvid?.trim() ?? ''
@@ -118,7 +125,7 @@ async function downloadSong() {
           {{ song?.title ?? `au${sid}` }}
         </div>
         <div class="mt-2 text-gray text-13px flex flex-wrap items-center gap-x-2 gap-y-1">
-          <span>歌手：{{ song?.author || '未知' }}</span>
+          <span>歌手：{{ singerName }}</span>
           <span>·</span>
           <span>
             UP：

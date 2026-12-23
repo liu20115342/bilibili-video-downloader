@@ -114,6 +114,18 @@ const audioTagText = computed(() => {
     if (outputFormat === 'Mp3' || outputFormat === 'Flac') {
       return `音频(${sourceName} → ${getAudioOutputShortLabel(outputFormat, audioProcessTask.value?.mp3_bitrate)})`
     }
+    if (outputFormat === 'Original') {
+      const lossless =
+        props.p.audio_zone_quality === 'Lossless'
+          ? true
+          : props.p.audio_zone_quality === null || props.p.audio_zone_quality === 'Unknown'
+            ? 'unknown'
+            : false
+      return `音频(${sourceName} → ${getAudioOutputShortLabel(outputFormat, audioProcessTask.value?.mp3_bitrate, {
+        audioZone: true,
+        lossless,
+      })})`
+    }
     return `音频(${sourceName})`
   }
 
