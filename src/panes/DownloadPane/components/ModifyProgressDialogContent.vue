@@ -32,6 +32,7 @@ const progressData = ref<ProgressData>(JSON.parse(JSON.stringify(props.p)))
 progressData.value.audio_process_task = normalizeAudioProcessTask(progressData.value.audio_process_task)
 progressData.value.notices = progressData.value.notices ?? []
 progressData.value.fail_reason = progressData.value.fail_reason ?? null
+lockDolbyOutputFormat()
 
 const availableMediaFormats = ref<AvailableMediaFormats>()
 const downloadMode = ref<DownloadMode>(inferTaskDownloadMode(progressData.value))
@@ -110,11 +111,10 @@ watch(downloadMode, (mode) => {
 
 watch(
   () => progressData.value.audio_task.audio_quality,
-  (quality) => {
-    if (quality === 'Dolby') {
-      progressData.value.audio_process_task.output_format = 'Original'
-    }
+  () => {
+    lockDolbyOutputFormat()
   },
+  { immediate: true },
 )
 
 onMounted(async () => {
@@ -146,9 +146,17 @@ onMounted(async () => {
   }
 
   availableMediaFormats.value = result.data
+  lockDolbyOutputFormat()
 })
 
+function lockDolbyOutputFormat() {
+  if (progressData.value.audio_task.audio_quality === 'Dolby') {
+    progressData.value.audio_process_task.output_format = 'Original'
+  }
+}
+
 async function restartDownloadTask() {
+  lockDolbyOutputFormat()
   await commands.restartDownloadTask({
     task_id: progressData.value.task_id,
 
@@ -188,6 +196,10 @@ function toVideoFormatSelectValue(videoQuality: VideoQuality, codecType: CodecTy
 }
 
 function switchToFlac() {
+  if (progressData.value.audio_task.audio_quality === 'Dolby') {
+    progressData.value.audio_process_task.output_format = 'Original'
+    return
+  }
   progressData.value.audio_process_task.output_format = 'Flac'
 }
 
@@ -198,6 +210,10 @@ function handleDownloadModeUpdate(value: string | number) {
 }
 
 function handleOutputFormatUpdate(value: AudioOutputFormat) {
+  if (progressData.value.audio_task.audio_quality === 'Dolby') {
+    progressData.value.audio_process_task.output_format = 'Original'
+    return
+  }
   progressData.value.audio_process_task.output_format = value
 }
 
