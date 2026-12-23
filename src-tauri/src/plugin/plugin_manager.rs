@@ -362,11 +362,13 @@ fn remove_runtime_by_path(
 
 /// Detects deserialization errors returned by legacy V1 plugin dylibs compiled before
 /// `EpisodeTypeV1::Audio` was added (`rc=2` / `解析 hook 输入失败` / `unknown variant 'Audio'`).
+/// Only this specific incompatibility is skipped; every other rc=2 parse failure follows
+/// the plugin's own FailOpen / FailClosed policy.
 pub(crate) fn is_legacy_audio_plugin_incompat_error(err: &eyre::Report) -> bool {
     let msg = format!("{err:#}");
     let is_input_parse_rc2 = msg.contains("code=2") && msg.contains("解析 hook 输入失败");
     let is_unknown_audio_variant = msg.contains("unknown variant") && msg.contains("Audio");
-    is_input_parse_rc2 || is_unknown_audio_variant
+    is_input_parse_rc2 && is_unknown_audio_variant
 }
 
 #[cfg(test)]
@@ -396,13 +398,35 @@ mod tests {
             .err()
             .expect("legacy enum must reject Audio variant");
 
-        let simulated_dylib_err = eyre!(
-            "插件返回错误码: code=2, detail=解析 hook 输入失败: {serde_err}"
-        );
+        let simulated_dylib_err =
+            eyre!("插件返回错误码: code=2, detail=解析 hook 输入失败: {serde_err}");
         assert!(is_legacy_audio_plugin_incompat_error(&simulated_dylib_err));
 
         // Genuine plugin business failure (rc=3) should NOT be masked as legacy incompatibility
         let business_err = eyre!("插件返回错误码: code=3, detail=custom plugin failure");
         assert!(!is_legacy_audio_plugin_incompat_error(&business_err));
+    }
+
+    #[test]
+    fn rc2_parse_failure_without_unknown_audio_variant_follows_plugin_failure_policy() {
+        // A new plugin that fails to parse hook input for reasons other than EpisodeType::Audio
+        // must NOT be skipped as a legacy plugin.
+        let other_parse_err =
+            eyre!("插件返回错误码: code=2, detail=解析 hook 输入失败: missing field `hook_point`");
+        assert!(!is_legacy_audio_plugin_incompat_error(&other_parse_err));
+
+        let unknown_other_variant = eyre!(
+            "插件返回错误码: code=2, detail=解析 hook 输入失败: unknown variant `Foo`, expected one of `Normal`, `Bangumi`, `Cheese`"
+        );
+        assert!(!is_legacy_audio_plugin_incompat_error(
+            &unknown_other_variant
+        ));
+
+        // `unknown variant` without `Audio` is not the legacy Audio incompatibility.
+        let unknown_without_audio =
+            eyre!("插件返回错误码: code=2, detail=解析 hook 输入失败: unknown variant `Bar`");
+        assert!(!is_legacy_audio_plugin_incompat_error(
+            &unknown_without_audio
+        ));
     }
 }

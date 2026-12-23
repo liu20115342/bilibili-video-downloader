@@ -209,6 +209,11 @@ impl AudioStreamUrl {
     }
 }
 
+/// Bilibili audio APIs return these codes when a song is offlined or missing.
+pub(crate) fn is_audio_offlined_api_code(code: i64) -> bool {
+    matches!(code, 4511001 | 7201006)
+}
+
 #[derive(Default, Debug, Deserialize)]
 #[serde(default)]
 pub(crate) struct RawAudioStatistic {
@@ -289,7 +294,10 @@ pub(crate) struct RawAudioSong {
     pub qualities: Vec<AudioSongQuality>,
     #[serde(alias = "play_num", deserialize_with = "deserialize_null_default")]
     pub play_count: i64,
-    #[serde(alias = "collection_num", deserialize_with = "deserialize_null_default")]
+    #[serde(
+        alias = "collection_num",
+        deserialize_with = "deserialize_null_default"
+    )]
     pub collect_count: i64,
     #[serde(alias = "comment_num", deserialize_with = "deserialize_null_default")]
     pub reply_count: i64,
@@ -559,7 +567,8 @@ mod tests {
         );
 
         // 3. data == null -> NotFound
-        let res_null = disambiguate_audio_menu_7201009(99999, Some(&serde_json::Value::Null)).unwrap();
+        let res_null =
+            disambiguate_audio_menu_7201009(99999, Some(&serde_json::Value::Null)).unwrap();
         assert_eq!(res_null, AudioMenuSearchResult::NotFound { am_id: 99999 });
 
         // 4. data == None -> NotFound
@@ -643,5 +652,37 @@ mod tests {
         assert!(!menu_song.is_cacheable);
         assert!(menu_song.is_pay);
         assert!(menu_song.is_preview_only);
+    }
+
+    #[test]
+    fn audio_stream_url_is_unplayable_when_type_negative_or_cdns_empty() {
+        let playable = AudioStreamUrl {
+            quality_type: 2,
+            cdns: vec!["https://example.com/a.m4a".to_string()],
+            ..Default::default()
+        };
+        assert!(!playable.is_unplayable());
+
+        let negative_type = AudioStreamUrl {
+            quality_type: -1,
+            cdns: vec!["https://example.com/a.m4a".to_string()],
+            ..Default::default()
+        };
+        assert!(negative_type.is_unplayable());
+
+        let empty_cdns = AudioStreamUrl {
+            quality_type: 2,
+            cdns: Vec::new(),
+            ..Default::default()
+        };
+        assert!(empty_cdns.is_unplayable());
+    }
+
+    #[test]
+    fn offlined_api_codes_are_4511001_and_7201006() {
+        assert!(is_audio_offlined_api_code(4511001));
+        assert!(is_audio_offlined_api_code(7201006));
+        assert!(!is_audio_offlined_api_code(0));
+        assert!(!is_audio_offlined_api_code(7201009));
     }
 }

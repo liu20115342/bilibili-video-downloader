@@ -679,51 +679,48 @@ impl DownloadProgress {
                     .song_id
                     .ok_or_eyre("progress中的song_id为None，无法获取音频区链接")?;
 
-                // Lazily hydrate singer / lyric_url / cover from songs/playing if missing
-                // (e.g. tasks created from AM playlist or Favorites where list API lacks them).
-                let need_song_detail = self.audio_singer.is_none()
-                    || (self.lyric_task.selected
-                        && self.lyric_task.url.is_none()
-                        && !self.lyric_task.no_lyric)
-                    || self.cover_task.url.is_empty();
-                if need_song_detail {
-                    match bili_client
-                        .get_audio_song_info(song_id)
-                        .await
-                        .wrap_err("获取音频详情失败")?
-                    {
+                // Always verify playability before fetching the stream URL.
+                // Singer / lyric / cover may already be present (single-song search),
+                // but offlined / is_cacheable / preview-only still have to be checked.
+                // songs/playing and web/song/info also map 4511001 / 7201006 to Offlined.
+                let song_info = bili_client
+                    .get_audio_song_info(song_id)
+                    .await
+                    .wrap_err("获取音频详情失败")?;
+                if let Some(reason) = audio_search_fail_reason(&song_info, song_id) {
+                    self.fail_reason = Some(reason.clone());
+                    return Err(match &song_info {
                         AudioSingleSearchResult::Available { song } => {
-                            if !song.is_cacheable {
-                                self.fail_reason = Some(TaskFailReason::AudioUnplayable);
-                                return Err(eyre!("该音频仅支持试听或不可下载"));
-                            }
-                            self.hydrate_from_audio_song_info(&song);
+                            audio_song_fail_error(song, &reason)
                         }
                         AudioSingleSearchResult::Offlined { .. }
                         | AudioSingleSearchResult::NotFound { .. } => {
-                            self.fail_reason = Some(TaskFailReason::AudioOfflined { song_id });
-                            return Err(eyre!("该音频(au{song_id})已下架或不存在"));
+                            eyre!("该音频(au{song_id})已下架或不存在")
                         }
-                    }
+                    });
+                }
+                if let AudioSingleSearchResult::Available { song } = &song_info {
+                    self.hydrate_from_audio_song_info(song);
                 }
 
                 if need_prepare_audio {
                     let requested = self.audio_zone_quality.unwrap_or(AudioZoneQuality::Unknown);
-                    let stream_url = match bili_client.get_audio_stream_url(song_id, requested).await
-                    {
-                        Ok(stream_url) => stream_url,
-                        Err(AudioStreamError::Offlined(sid)) => {
-                            self.fail_reason = Some(TaskFailReason::AudioOfflined { song_id: sid });
-                            return Err(eyre!("该音频(au{sid})已下架或不存在"));
-                        }
-                        Err(AudioStreamError::Unplayable) => {
-                            self.fail_reason = Some(TaskFailReason::AudioUnplayable);
-                            return Err(eyre!("该音频仅支持试听或暂无可用音频流"));
-                        }
-                        Err(AudioStreamError::Other(err)) => {
-                            return Err(err.wrap_err("获取音频区音频流链接失败"));
-                        }
-                    };
+                    let stream_url =
+                        match bili_client.get_audio_stream_url(song_id, requested).await {
+                            Ok(stream_url) => stream_url,
+                            Err(AudioStreamError::Offlined(sid)) => {
+                                self.fail_reason =
+                                    Some(TaskFailReason::AudioOfflined { song_id: sid });
+                                return Err(eyre!("该音频(au{sid})已下架或不存在"));
+                            }
+                            Err(AudioStreamError::Unplayable) => {
+                                self.fail_reason = Some(TaskFailReason::AudioUnplayable);
+                                return Err(eyre!("该音频仅支持试听或暂无可用音频流"));
+                            }
+                            Err(AudioStreamError::Other(err)) => {
+                                return Err(err.wrap_err("获取音频区音频流链接失败"));
+                            }
+                        };
 
                     let actual = stream_url.actual_quality();
                     self.apply_audio_zone_quality_outcome(requested, actual);
@@ -1508,18 +1505,54 @@ fn create_normal_progresses_for_season(
 
 #[allow(clippy::too_many_lines)]
 #[instrument(level = "error", skip_all)]
+pub(crate) fn audio_song_fail_reason(song: &AudioSongInfo) -> Option<TaskFailReason> {
+    if song.is_off || song.is_del {
+        Some(TaskFailReason::AudioOfflined { song_id: song.sid })
+    } else if !song.is_cacheable || song.is_preview_only || song.limit != 0 {
+        Some(TaskFailReason::AudioUnplayable)
+    } else {
+        None
+    }
+}
+
+fn audio_song_fail_error(song: &AudioSongInfo, reason: &TaskFailReason) -> eyre::Report {
+    match reason {
+        TaskFailReason::AudioOfflined { song_id } => {
+            eyre!("该音频(au{song_id})已下架或不存在")
+        }
+        TaskFailReason::AudioUnplayable => eyre!("该音频仅支持试听或不可下载"),
+        _ => eyre!("该音频(au{})不可下载", song.sid),
+    }
+}
+
+fn reject_unplayable_audio_song(song: &AudioSongInfo) -> eyre::Result<()> {
+    if let Some(reason) = audio_song_fail_reason(song) {
+        return Err(audio_song_fail_error(song, &reason));
+    }
+    Ok(())
+}
+
+pub(crate) fn audio_search_fail_reason(
+    result: &AudioSingleSearchResult,
+    song_id: i64,
+) -> Option<TaskFailReason> {
+    match result {
+        AudioSingleSearchResult::Available { song } => audio_song_fail_reason(song),
+        AudioSingleSearchResult::Offlined { .. } | AudioSingleSearchResult::NotFound { .. } => {
+            Some(TaskFailReason::AudioOfflined { song_id })
+        }
+    }
+}
+
 pub(crate) fn create_audio_single_progress(
     config: &Config,
     song: &AudioSongInfo,
     audio_zone_quality: Option<AudioZoneQuality>,
 ) -> eyre::Result<DownloadProgress> {
+    reject_unplayable_audio_song(song)?;
     let create_ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let tasks = Tasks::new_for_audio_zone(
-        config,
-        &song.cover,
-        song.lyric_url.clone(),
-        !song.has_lyric,
-    );
+    let tasks =
+        Tasks::new_for_audio_zone(config, &song.cover, song.lyric_url.clone(), !song.has_lyric);
     let audio_singer = (!song.author.trim().is_empty()).then(|| song.author.trim().to_string());
 
     Ok(DownloadProgress {
@@ -1578,6 +1611,10 @@ pub(crate) fn create_audio_menu_progresses(
 
     for (idx, item) in songs.iter().enumerate() {
         let song = &item.song;
+        if let Some(reason) = audio_song_fail_reason(song) {
+            tracing::warn!(song_id = song.sid, ?reason, "跳过不可下载的音频歌单曲目");
+            continue;
+        }
         #[allow(clippy::cast_possible_wrap)]
         let track_order = if item.track_order > 0 {
             item.track_order
@@ -1586,8 +1623,7 @@ pub(crate) fn create_audio_menu_progresses(
         };
         // menus/<am_id> omits lyric_url (always null), so leave no_lyric = false for lazy hydration
         let tasks = Tasks::new_for_audio_zone(config, &song.cover, song.lyric_url.clone(), false);
-        let audio_singer =
-            (!song.author.trim().is_empty()).then(|| song.author.trim().to_string());
+        let audio_singer = (!song.author.trim().is_empty()).then(|| song.author.trim().to_string());
         let collection_title = if menu_info.title.trim().is_empty() {
             song.title.clone()
         } else {
@@ -1662,11 +1698,10 @@ pub(crate) fn create_audio_fav_progresses(
             );
             continue;
         }
-        // MediaInFav lacks lyric_url and audio_singer; both will be hydrated lazily during prepare
+        // MediaInFav lacks lyric_url, audio_singer, is_off, is_cacheable, and limit.
+        // Those fields are hydrated and playability is checked during prepare.
         let tasks = Tasks::new_for_audio_zone(config, &media.cover, None, false);
-        let collection_title = fav_title_opt
-            .clone()
-            .unwrap_or_else(|| media.title.clone());
+        let collection_title = fav_title_opt.clone().unwrap_or_else(|| media.title.clone());
         let pub_ts = if media.pubtime > 0 {
             media.pubtime
         } else {
@@ -2699,11 +2734,13 @@ mod tests {
             lyric_url: Some("https://example.com/15664.lrc".to_string()),
             has_lyric: true,
             bvid: Some("BV1Ps411Z7wy".to_string()),
+            is_cacheable: true,
             ..Default::default()
         };
 
-        let single = create_audio_single_progress(&config, &song, Some(AudioZoneQuality::Audio320K))
-            .expect("should create single audio progress");
+        let single =
+            create_audio_single_progress(&config, &song, Some(AudioZoneQuality::Audio320K))
+                .expect("should create single audio progress");
         assert_eq!(single.episode_type, EpisodeType::Audio);
         assert_eq!(single.song_id, Some(15664));
         assert_eq!(single.audio_singer.as_deref(), Some("茶理理"));
@@ -2778,12 +2815,162 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let fav_tasks = create_audio_fav_progresses(&config, "我的歌单收藏", &medias, None).unwrap();
+        let fav_tasks =
+            create_audio_fav_progresses(&config, "我的歌单收藏", &medias, None).unwrap();
         assert_eq!(fav_tasks.len(), 1);
         assert_eq!(fav_tasks[0].song_id, Some(15664));
         assert_eq!(fav_tasks[0].fav_title.as_deref(), Some("我的歌单收藏"));
         assert_eq!(fav_tasks[0].collection_title, "我的歌单收藏");
         assert_eq!(fav_tasks[0].audio_singer, None); // hydrated lazily
+    }
+
+    fn playable_audio_song_with_full_metadata() -> AudioSongInfo {
+        AudioSongInfo {
+            sid: 15664,
+            title: "威风堂堂".to_string(),
+            author: "茶理理".to_string(),
+            uname: "茶理理理子".to_string(),
+            uid: 684_169,
+            cover: "https://example.com/cover.jpg".to_string(),
+            duration: 200,
+            lyric_url: Some("https://example.com/15664.lrc".to_string()),
+            has_lyric: true,
+            is_cacheable: true,
+            is_preview_only: false,
+            is_off: false,
+            is_del: false,
+            limit: 0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn audio_song_fail_reason_covers_offlined_uncacheable_and_preview_only() {
+        let playable = playable_audio_song_with_full_metadata();
+        assert_eq!(audio_song_fail_reason(&playable), None);
+
+        let mut offlined = playable.clone();
+        offlined.is_off = true;
+        assert_eq!(
+            audio_song_fail_reason(&offlined),
+            Some(TaskFailReason::AudioOfflined { song_id: 15664 })
+        );
+
+        let mut deleted = playable.clone();
+        deleted.is_del = true;
+        assert_eq!(
+            audio_song_fail_reason(&deleted),
+            Some(TaskFailReason::AudioOfflined { song_id: 15664 })
+        );
+
+        // Singer, lyric, and cover are present, but the song is not cacheable.
+        let mut uncacheable = playable.clone();
+        uncacheable.is_cacheable = false;
+        assert!(uncacheable.author == "茶理理");
+        assert!(uncacheable.lyric_url.is_some());
+        assert!(!uncacheable.cover.is_empty());
+        assert_eq!(
+            audio_song_fail_reason(&uncacheable),
+            Some(TaskFailReason::AudioUnplayable)
+        );
+
+        let mut preview_only = playable.clone();
+        preview_only.is_preview_only = true;
+        assert_eq!(
+            audio_song_fail_reason(&preview_only),
+            Some(TaskFailReason::AudioUnplayable)
+        );
+
+        let mut limited = playable;
+        limited.limit = 1;
+        limited.limitdesc = "试听".to_string();
+        assert_eq!(
+            audio_song_fail_reason(&limited),
+            Some(TaskFailReason::AudioUnplayable)
+        );
+
+        assert_eq!(
+            audio_search_fail_reason(
+                &AudioSingleSearchResult::Offlined {
+                    sid: 15664,
+                    song: None
+                },
+                15664
+            ),
+            Some(TaskFailReason::AudioOfflined { song_id: 15664 })
+        );
+        assert_eq!(
+            audio_search_fail_reason(&AudioSingleSearchResult::NotFound { sid: 15664 }, 15664),
+            Some(TaskFailReason::AudioOfflined { song_id: 15664 })
+        );
+        assert_eq!(
+            audio_search_fail_reason(
+                &AudioSingleSearchResult::Available {
+                    song: playable_audio_song_with_full_metadata()
+                },
+                15664
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn create_audio_tasks_reject_offlined_uncacheable_and_preview_only_songs() {
+        let config = Config::from_json_str("{}", Path::new("/tmp/app_data"));
+        let playable = playable_audio_song_with_full_metadata();
+        create_audio_single_progress(&config, &playable, None)
+            .expect("playable song with singer/lyric/cover should create a task");
+
+        let mut uncacheable = playable.clone();
+        uncacheable.is_cacheable = false;
+        let err = create_audio_single_progress(&config, &uncacheable, None)
+            .expect_err("uncacheable song must be rejected at creation");
+        assert!(err.to_string().contains("试听") || err.to_string().contains("不可下载"));
+
+        let mut offlined = playable.clone();
+        offlined.is_off = true;
+        let err = create_audio_single_progress(&config, &offlined, None)
+            .expect_err("offlined song must be rejected at creation");
+        assert!(err.to_string().contains("下架") || err.to_string().contains("不存在"));
+
+        let mut preview_only = playable.clone();
+        preview_only.is_preview_only = true;
+        preview_only.limit = 1;
+        let err = create_audio_single_progress(&config, &preview_only, None)
+            .expect_err("preview-only song must be rejected at creation");
+        assert!(err.to_string().contains("试听") || err.to_string().contains("不可下载"));
+
+        let menu_info = AudioMenuInfo {
+            am_id: 10624,
+            title: "新曲推荐".to_string(),
+            ..Default::default()
+        };
+        let menu_tasks = create_audio_menu_progresses(
+            &config,
+            &menu_info,
+            &[
+                AudioMenuSongItem {
+                    song: playable.clone(),
+                    track_order: 1,
+                },
+                AudioMenuSongItem {
+                    song: uncacheable,
+                    track_order: 2,
+                },
+                AudioMenuSongItem {
+                    song: offlined,
+                    track_order: 3,
+                },
+                AudioMenuSongItem {
+                    song: preview_only,
+                    track_order: 4,
+                },
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(menu_tasks.len(), 1);
+        assert_eq!(menu_tasks[0].song_id, Some(15664));
     }
 
     #[test]

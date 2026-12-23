@@ -25,6 +25,7 @@ use crate::{
         audio_info::{
             AudioMenuSearchResult, AudioSingleSearchResult, AudioSongQuality, AudioStreamUrl,
             RawAudioMenuResponse, RawAudioSong, disambiguate_audio_menu_7201009,
+            is_audio_offlined_api_code,
         },
         audio_zone_quality::AudioZoneQuality,
         bangumi_follow_info::BangumiFollowInfo, bangumi_info::BangumiInfo,
@@ -1134,7 +1135,7 @@ impl BiliClient {
             }
         };
 
-        if matches!(bili_resp.code, 4511001 | 7201006) {
+        if is_audio_offlined_api_code(bili_resp.code) {
             return Ok(AudioSingleSearchResult::Offlined { sid, song: None });
         }
 
@@ -1189,7 +1190,7 @@ impl BiliClient {
         let bili_resp: BiliResp =
             serde_json::from_str(&body).wrap_err(format!("将body解析为BiliResp失败: {body}"))?;
 
-        if matches!(bili_resp.code, 4511001 | 7201006) {
+        if is_audio_offlined_api_code(bili_resp.code) {
             return Ok(AudioSingleSearchResult::Offlined { sid, song: None });
         }
         if bili_resp.code != 0 {
@@ -1262,7 +1263,7 @@ impl BiliClient {
             .wrap_err(format!("将body解析为BiliResp失败: {body}"))
             .map_err(AudioStreamError::Other)?;
 
-        if matches!(bili_resp.code, 4511001 | 7201006) {
+        if is_audio_offlined_api_code(bili_resp.code) {
             return Err(AudioStreamError::Offlined(song_id));
         }
         if bili_resp.code != 0 {

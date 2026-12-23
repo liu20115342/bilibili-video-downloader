@@ -140,7 +140,9 @@ pub fn is_flac_complete(file_path: &Path, expected_size: u64) -> eyre::Result<bo
         .metadata()
         .wrap_err(format!("获取文件`{}`元数据失败", file_path.display()))?
         .len();
-    if real_size < 4 {
+    // fLaC magic (4) + metadata block header (4) + STREAMINFO payload (34)
+    const MIN_FLAC_HEADER_SIZE: u64 = 42;
+    if real_size < MIN_FLAC_HEADER_SIZE {
         return Ok(false);
     }
     if expected_size > 0 && real_size != expected_size {
@@ -149,7 +151,19 @@ pub fn is_flac_complete(file_path: &Path, expected_size: u64) -> eyre::Result<bo
     let mut magic = [0u8; 4];
     file.read_exact(&mut magic)
         .wrap_err(format!("读取FLAC文件魔数失败: `{}`", file_path.display()))?;
-    Ok(&magic == b"fLaC")
+    if &magic != b"fLaC" {
+        return Ok(false);
+    }
+
+    let mut block_header = [0u8; 4];
+    file.read_exact(&mut block_header).wrap_err(format!(
+        "读取FLAC STREAMINFO块头失败: `{}`",
+        file_path.display()
+    ))?;
+    let block_type = block_header[0] & 0x7F;
+    let block_len = u32::from_be_bytes([0, block_header[1], block_header[2], block_header[3]]);
+    // First metadata block must be STREAMINFO (type 0) with the fixed 34-byte payload.
+    Ok(block_type == 0 && block_len == 34)
 }
 
 pub trait ToXml {
@@ -215,22 +229,52 @@ pub fn get_ffmpeg_program() -> eyre::Result<PathBuf> {
 mod tests {
     use super::*;
 
+    fn minimal_valid_flac_bytes() -> Vec<u8> {
+        let mut bytes = b"fLaC".to_vec();
+        // last-metadata-block flag set, STREAMINFO type 0, length 34
+        bytes.extend_from_slice(&[0x80, 0x00, 0x00, 0x22]);
+        bytes.extend_from_slice(&[0u8; 34]);
+        bytes
+    }
+
     #[test]
-    fn is_flac_complete_validates_magic_and_expected_size_without_mp4_parser() {
+    fn is_flac_complete_validates_magic_streaminfo_and_expected_size() {
         let dir = std::env::temp_dir().join(format!("bvd-flac-check-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
         let valid_flac = dir.join("valid.flac");
-        std::fs::write(&valid_flac, b"fLaC\x00\x00\x00\x22payload").unwrap();
+        std::fs::write(&valid_flac, minimal_valid_flac_bytes()).unwrap();
         let len = std::fs::metadata(&valid_flac).unwrap().len();
         assert!(is_flac_complete(&valid_flac, len).unwrap());
         assert!(!is_flac_complete(&valid_flac, len + 10).unwrap());
         assert!(!is_mp4_complete(&valid_flac).unwrap());
 
+        let truncated = dir.join("truncated.flac");
+        // STREAMINFO header claims 34 bytes, but the payload is incomplete.
+        std::fs::write(&truncated, b"fLaC\x00\x00\x00\x22payload").unwrap();
+        let truncated_len = std::fs::metadata(&truncated).unwrap().len();
+        assert!(!is_flac_complete(&truncated, truncated_len).unwrap());
+
         let bad_magic = dir.join("bad.flac");
-        std::fs::write(&bad_magic, b"\x00\x00\x00\x18ftypM4A ").unwrap();
+        let mut bad_magic_bytes = minimal_valid_flac_bytes();
+        bad_magic_bytes[0..4].copy_from_slice(b"fTyp");
+        std::fs::write(&bad_magic, &bad_magic_bytes).unwrap();
         let bad_len = std::fs::metadata(&bad_magic).unwrap().len();
         assert!(!is_flac_complete(&bad_magic, bad_len).unwrap());
+
+        let bad_block_type = dir.join("bad-type.flac");
+        let mut bad_type_bytes = minimal_valid_flac_bytes();
+        bad_type_bytes[4] = 0x81; // last block, type 1 (PADDING), not STREAMINFO
+        std::fs::write(&bad_block_type, &bad_type_bytes).unwrap();
+        let bad_type_len = std::fs::metadata(&bad_block_type).unwrap().len();
+        assert!(!is_flac_complete(&bad_block_type, bad_type_len).unwrap());
+
+        let bad_block_len = dir.join("bad-len.flac");
+        let mut bad_len_bytes = minimal_valid_flac_bytes();
+        bad_len_bytes[7] = 0x21; // STREAMINFO length 33 instead of 34
+        std::fs::write(&bad_block_len, &bad_len_bytes).unwrap();
+        let bad_block_len_size = std::fs::metadata(&bad_block_len).unwrap().len();
+        assert!(!is_flac_complete(&bad_block_len, bad_block_len_size).unwrap());
 
         let too_short = dir.join("short.flac");
         std::fs::write(&too_short, b"fLa").unwrap();
