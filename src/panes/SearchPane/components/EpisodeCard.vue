@@ -12,7 +12,9 @@ import {
   UserVideoSearchResult,
 } from '../../../bindings.ts'
 import SimpleCheckbox from '../../../components/SimpleCheckbox.vue'
-import { PhDownloadSimple, PhGoogleChromeLogo, PhQueue, PhMagnifyingGlass } from '@phosphor-icons/vue'
+import { PhDownloadSimple, PhGoogleChromeLogo, PhQueue, PhMagnifyingGlass, PhMusicNotes } from '@phosphor-icons/vue'
+import { useStore } from '../../../store.ts'
+import { getOneClickDownloadTitle, isAudioOnlyMode } from '../../../downloadMode.ts'
 import { NTime, useDialog } from 'naive-ui'
 import PartsDialogContent from './PartsDialogContent.vue'
 import { ensureHttps, extractBvid, isElementInViewport, playTaskToQueueAnimation } from '../../../utils.tsx'
@@ -24,6 +26,9 @@ onMounted(() => console.log('EpisodeCard mounted'))
 onUpdated(() => console.log('EpisodeCard updated'))
 
 const dialog = useDialog()
+const store = useStore()
+const audioOnly = computed(() => isAudioOnlyMode(store.config))
+const downloadButtonTitle = computed(() => getOneClickDownloadTitle(store.config))
 
 export type EpisodeInfo = {
   episodeType: 'Normal' | 'Bangumi' | 'Cheese'
@@ -242,10 +247,11 @@ defineExpose({ playDownloadAnimation, episodeInfo })
       <IconButton
         v-if="downloadEpisode !== undefined"
         ref="downloadButtonRef"
-        title="一键下载"
+        :title="downloadButtonTitle"
         class="ml-auto"
         @click="handleDownloadClick">
-        <PhDownloadSimple :size="24" />
+        <PhMusicNotes v-if="audioOnly" :size="24" />
+        <PhDownloadSimple v-else :size="24" />
       </IconButton>
     </div>
   </div>

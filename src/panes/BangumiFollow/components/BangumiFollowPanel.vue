@@ -6,8 +6,11 @@ import BangumiFollowCard from './BangumiFollowCard.vue'
 import { useEpisodeDropdown, useEpisodeSelection } from '../../../utils.tsx'
 import { PartialSelectionOptions, SelectionArea } from '@viselect/vue'
 import { NButton, NDropdown, NPagination, NSelect, SelectOption } from 'naive-ui'
+import DownloadModeSwitch from '../../../components/DownloadModeSwitch.vue'
+import { getBatchDownloadLabel, isAudioOnlyMode } from '../../../downloadMode.ts'
 
 const store = useStore()
+const batchDownloadLabel = computed(() => getBatchDownloadLabel(isAudioOnlyMode(store.config), true))
 
 const bangumiFollowInfo = defineModel<BangumiFollowInfo>('bangumiFollowInfo', { required: true })
 
@@ -205,7 +208,8 @@ function useBangumiFollowCard(
         :options="selectFollowStatusOptions"
         size="small"
         @update:value="getBangumiFollowInfo(1)" />
-      <n-button class="ml-auto" size="small" type="primary" @click="downloadCheckedEpisodes">下载勾选剧集</n-button>
+      <DownloadModeSwitch class="ml-auto" />
+      <n-button size="small" type="primary" @click="downloadCheckedEpisodes">{{ batchDownloadLabel }}</n-button>
     </div>
 
     <n-dropdown

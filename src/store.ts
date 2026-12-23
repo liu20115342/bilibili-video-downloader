@@ -1,19 +1,73 @@
 import { defineStore } from 'pinia'
-import { ref, computed, readonly } from 'vue'
-import { Config, UserInfo } from './bindings.ts'
+import { nextTick, ref, computed, readonly } from 'vue'
+import { commands, Config, DownloadMode, UserInfo } from './bindings.ts'
 import { CurrentNavName } from './AppContent.vue'
-import { ProgressData } from './panes/DownloadPane/DownloadPane.vue'
+import type { ProgressData } from './panes/DownloadPane/DownloadPane.vue'
+import { applyDownloadMode, normalizeConfig } from './downloadMode.ts'
 
 export const useStore = defineStore('store', () => {
   const config = ref<Config>()
   const userInfo = ref<UserInfo>()
   const currentNavName = ref<CurrentNavName>('search')
   const downloadSpeed = ref<string>('')
+  const configSaveSilent = ref<boolean>(false)
 
   const { progresses, updateProgresses } = useProgresses()
   const uncompletedProgressesCount = computed<number>(() => {
     return Array.from(progresses.value.values()).filter(({ state }) => state !== 'Completed').length
   })
+
+  async function saveConfig(): Promise<boolean> {
+    if (config.value === undefined) {
+      return false
+    }
+
+    const result = await commands.saveConfig(config.value)
+    if (result.status === 'error') {
+      console.error(result.error)
+      return false
+    }
+    return true
+  }
+
+  function beginSilentConfigSave() {
+    configSaveSilent.value = true
+  }
+
+  async function endSilentConfigSave() {
+    await nextTick()
+    configSaveSilent.value = false
+  }
+
+  async function saveConfigSilently(): Promise<boolean> {
+    beginSilentConfigSave()
+    try {
+      return await saveConfig()
+    } finally {
+      await endSilentConfigSave()
+    }
+  }
+
+  function setConfig(nextConfig: Config) {
+    config.value = normalizeConfig(nextConfig)
+  }
+
+  async function setDownloadMode(mode: DownloadMode, silent = true): Promise<boolean> {
+    if (config.value === undefined) {
+      return false
+    }
+    if (silent) {
+      beginSilentConfigSave()
+    }
+    try {
+      applyDownloadMode(config.value, mode)
+      return await saveConfig()
+    } finally {
+      if (silent) {
+        await endSilentConfigSave()
+      }
+    }
+  }
 
   return {
     config,
@@ -23,6 +77,13 @@ export const useStore = defineStore('store', () => {
     updateProgresses,
     uncompletedProgressesCount,
     downloadSpeed,
+    configSaveSilent,
+    saveConfig,
+    saveConfigSilently,
+    beginSilentConfigSave,
+    endSilentConfigSave,
+    setConfig,
+    setDownloadMode,
   }
 })
 

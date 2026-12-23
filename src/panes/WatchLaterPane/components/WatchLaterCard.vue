@@ -3,7 +3,9 @@ import { MediaInWatchLater } from '../../../bindings.ts'
 import { computed, inject, useTemplateRef } from 'vue'
 import { navDownloadButtonRefKey } from '../../../injection_keys.ts'
 import { ensureHttps, extractEpId, isElementInViewport, playTaskToQueueAnimation } from '../../../utils.tsx'
-import { PhDownloadSimple, PhGoogleChromeLogo, PhMagnifyingGlass } from '@phosphor-icons/vue'
+import { PhDownloadSimple, PhGoogleChromeLogo, PhMagnifyingGlass, PhMusicNotes } from '@phosphor-icons/vue'
+import { useStore } from '../../../store.ts'
+import { getOneClickDownloadTitle, isAudioOnlyMode } from '../../../downloadMode.ts'
 import SimpleCheckbox from '../../../components/SimpleCheckbox.vue'
 import { SearchType } from '../../SearchPane/SearchPane.vue'
 import IconButton from '../../../components/IconButton.vue'
@@ -21,6 +23,9 @@ const props = defineProps<{
 const navDownloadButtonRef = inject(navDownloadButtonRefKey)
 const rootDivRef = useTemplateRef('rootDivRef')
 const downloadButtonRef = useTemplateRef('downloadButtonRef')
+const store = useStore()
+const audioOnly = computed(() => isAudioOnlyMode(store.config))
+const downloadButtonTitle = computed(() => getOneClickDownloadTitle(store.config))
 
 const openInBrowserHref = computed<string>(() => {
   if (props.media.redirect_url === null) {
@@ -120,10 +125,11 @@ defineExpose({ playDownloadAnimation, media: props.media })
       <IconButton
         v-if="downloadEpisode !== undefined"
         ref="downloadButtonRef"
-        title="一键下载"
+        :title="downloadButtonTitle"
         class="ml-auto"
         @click="handleDownloadClick">
-        <PhDownloadSimple :size="24" />
+        <PhMusicNotes v-if="audioOnly" :size="24" />
+        <PhDownloadSimple v-else :size="24" />
       </IconButton>
     </div>
   </div>

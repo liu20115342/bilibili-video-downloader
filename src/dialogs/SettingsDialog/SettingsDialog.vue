@@ -18,7 +18,7 @@ const message = useMessage()
 const showing = defineModel<boolean>('showing', { required: true })
 
 onMounted(async () => {
-  store.config = await commands.getConfig()
+  store.setConfig(await commands.getConfig())
 })
 
 watch(
@@ -27,10 +27,12 @@ watch(
     if (store.config === undefined) {
       return
     }
+    if (store.configSaveSilent) {
+      return
+    }
 
-    const result = await commands.saveConfig(store.config)
-    if (result.status === 'error') {
-      console.error(result.error)
+    const saved = await store.saveConfig()
+    if (!saved) {
       return
     }
     message.success('保存配置成功')

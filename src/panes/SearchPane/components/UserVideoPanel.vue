@@ -6,8 +6,12 @@ import { useEpisodeCard, useEpisodeDropdown, useEpisodeSelection } from '../../.
 import { PartialSelectionOptions, SelectionArea } from '@viselect/vue'
 import { searchPaneRefKey } from '../../../injection_keys.ts'
 import { NButton, NDropdown, NPagination } from 'naive-ui'
+import { useStore } from '../../../store.ts'
+import { getBatchDownloadLabel, isAudioOnlyMode } from '../../../downloadMode.ts'
 
 const userVideoResult = defineModel<UserVideoSearchResult>('userVideoResult', { required: true })
+const store = useStore()
+const batchDownloadLabel = computed(() => getBatchDownloadLabel(isAudioOnlyMode(store.config)))
 
 const searchPaneRef = inject(searchPaneRefKey)
 
@@ -155,7 +159,9 @@ async function getUserVideoInfo(page: number) {
 
     <div class="flex gap-2 m-2 box-border">
       <n-pagination :page-count="pageCount" :page="currentPage" @update:page="getUserVideoInfo($event)" />
-      <n-button class="ml-auto" size="small" type="primary" @click="downloadCheckedEpisodes">下载勾选视频</n-button>
+      <n-button class="ml-auto" size="small" type="primary" @click="downloadCheckedEpisodes">
+        {{ batchDownloadLabel }}
+      </n-button>
     </div>
 
     <n-dropdown
