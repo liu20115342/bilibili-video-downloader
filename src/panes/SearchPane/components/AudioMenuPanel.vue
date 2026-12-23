@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, useTemplateRef, watch } from 'vue'
 import { AudioMenuSearchResult, AudioSongInfo, commands } from '../../../bindings.ts'
-import { PartialSelectionOptions, SelectionArea, SelectionEvent } from '@viselect/vue'
+import { PartialSelectionOptions, SelectionArea, SelectionEvent, VanillaSelectionArea } from '@viselect/vue'
 import { VList } from 'virtua/vue'
 import { NButton, NCollapseTransition, NDropdown, useMessage } from 'naive-ui'
 import { PhGoogleChromeLogo, PhMusicNotes } from '@phosphor-icons/vue'
@@ -40,6 +40,7 @@ const selectionOptions: PartialSelectionOptions = {
 const selectionAreaRef = useTemplateRef('selectionAreaRef')
 const listContainerRef = useTemplateRef('listContainerRef')
 const gestureSidByElement = new Map<Element, number>()
+let clearingSelection = false
 
 const songs = computed<AudioSongInfo[]>(() => (props.result.status === 'Available' ? props.result.songs : []))
 const downloadableSongs = computed(() => songs.value.filter((song) => isAudioSongDownloadable(song)))
@@ -57,7 +58,7 @@ watch(
     lastCheckedSid.value = null
     dragSelecting.value = false
     gestureSidByElement.clear()
-    selectionAreaRef.value?.selection?.clearSelection()
+    clearViselectDomSelection()
   },
 )
 
@@ -81,18 +82,45 @@ const { dropdownX, dropdownY, dropdownShowing, dropdownOptions, showDropdown } =
   },
 )
 
-function clearViselectDomSelection() {
-  selectionAreaRef.value?.selection?.clearSelection()
+function clearViselectDomSelection(selection?: SelectionEvent['selection']) {
+  const activeSelection = selection ?? selectionAreaRef.value?.selection
+  if (activeSelection === undefined || activeSelection === null || clearingSelection) {
+    return
+  }
+
+  clearingSelection = true
+  try {
+    // quiet=true: the default clearSelection() emits move/stop synchronously and re-enters these handlers.
+    activeSelection.clearSelection(true, true)
+  } finally {
+    clearingSelection = false
+  }
 }
 
 function abortDragSelection(selection?: SelectionEvent['selection']) {
   dragSelecting.value = false
   gestureSidByElement.clear()
-  if (selection !== undefined) {
-    selection.clearSelection()
-    return
+  clearViselectDomSelection(selection)
+}
+
+function shouldIgnoreSelectionStart(event: MouseEvent | TouchEvent | null): boolean {
+  const target = event?.target
+  if (!(target instanceof Element)) {
+    return false
   }
-  clearViselectDomSelection()
+  if (target.closest('a, button, input, textarea, select, [data-audio-menu-interactive]') !== null) {
+    return true
+  }
+  const row = target.closest('[data-sid]')
+  return row !== null && !row.classList.contains('selectable')
+}
+
+function handleSelectionInit(selection: VanillaSelectionArea) {
+  selection.on('beforestart', ({ event }: SelectionEvent) => {
+    if (shouldIgnoreSelectionStart(event)) {
+      return false
+    }
+  })
 }
 
 function readElementSid(element: Element): number | null {
@@ -135,7 +163,7 @@ function handleSelectionStart({ event, selection }: SelectionEvent) {
   dragSelecting.value = true
   gestureSidByElement.clear()
   if (!event?.ctrlKey && !event?.metaKey) {
-    selection.clearSelection()
+    clearViselectDomSelection(selection)
     selectedIds.value.clear()
     return
   }
@@ -155,8 +183,7 @@ function handleSelectionMove({
     changed: { added, removed },
   },
 }: SelectionEvent) {
-  if (!dragSelecting.value) {
-    selection.clearSelection()
+  if (clearingSelection || !dragSelecting.value) {
     return
   }
 
@@ -188,10 +215,16 @@ function handleSelectionMove({
 }
 
 function handleSelectionStop() {
+  if (clearingSelection) {
+    return
+  }
   abortDragSelection()
 }
 
 function handleListScroll() {
+  if (clearingSelection) {
+    return
+  }
   abortDragSelection()
 }
 
@@ -326,6 +359,7 @@ async function downloadCheckedSongs() {
     <SelectionArea
       ref="selectionAreaRef"
       :options="selectionOptions"
+      @init="handleSelectionInit"
       @move="handleSelectionMove"
       @start="handleSelectionStart"
       @stop="handleSelectionStop" />
@@ -373,11 +407,12 @@ async function downloadCheckedSongs() {
 
     <div
       ref="listContainerRef"
-      class="audio-menu-panel-selection-container flex-1 min-h-0 px-2"
+      class="audio-menu-panel-selection-container flex-1 min-h-0 overflow-hidden px-2"
       @contextmenu="handlePanelContextMenu">
       <VList
-        class="h-full"
+        class="h-full overflow-hidden"
         :data="songs"
+        :item-size="36"
         @scroll="handleListScroll"
         #default="{ item, index }: { item: AudioSongInfo; index: number }">
         <div
@@ -389,11 +424,13 @@ async function downloadCheckedSongs() {
             selectedIds.has(item.sid) ? 'selected bg-[rgb(204,232,255)]' : 'hover:bg-gray-1',
           ]"
           @contextmenu="handleRowContextMenu($event, item)">
-          <SimpleCheckbox
-            size="small"
-            :checked="checkboxChecked(item)"
-            :on-click="(event) => handleCheckboxClick(item, event)"
-            :class="{ 'pointer-events-none': !isAudioSongDownloadable(item) }" />
+          <div data-audio-menu-interactive class="flex items-center justify-center" @mousedown.stop @click.stop>
+            <SimpleCheckbox
+              size="small"
+              :checked="checkboxChecked(item)"
+              :on-click="(event) => handleCheckboxClick(item, event)"
+              :class="{ 'pointer-events-none': !isAudioSongDownloadable(item) }" />
+          </div>
           <span class="text-gray">{{ String(index + 1).padStart(2, '0') }}</span>
           <span class="truncate" :title="item.title">{{ item.title }}</span>
           <span class="truncate text-gray" :title="getAudioSongSingerName(item)">
@@ -401,13 +438,14 @@ async function downloadCheckedSongs() {
           </span>
           <span class="text-gray">{{ formatAudioDuration(item.duration) }}</span>
           <ColorfulTag :color="isAudioSongDownloadable(item) ? 'blue' : 'gray'">{{ qualityLabel(item) }}</ColorfulTag>
-          <IconButton
-            v-if="isAudioSongDownloadable(item)"
-            :title="downloadTitle"
-            @click="downloadSong(item, index + 1)">
-            <PhMusicNotes :size="20" />
-          </IconButton>
-          <span v-else></span>
+          <div class="flex h-7 items-center justify-center" data-audio-menu-interactive @mousedown.stop @click.stop>
+            <IconButton
+              v-if="isAudioSongDownloadable(item)"
+              :title="downloadTitle"
+              @click="downloadSong(item, index + 1)">
+              <PhMusicNotes :size="20" />
+            </IconButton>
+          </div>
         </div>
       </VList>
     </div>
