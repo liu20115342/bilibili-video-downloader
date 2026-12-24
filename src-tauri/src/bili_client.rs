@@ -8,7 +8,7 @@ use prost::Message;
 use reqwest::{Client, StatusCode};
 use reqwest_middleware::ClientWithMiddleware;
 use reqwest_retry::{Jitter, RetryTransientMiddleware, policies::ExponentialBackoff};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use tauri::{
     AppHandle,
@@ -28,17 +28,32 @@ use crate::{
             is_audio_offlined_api_code,
         },
         audio_zone_quality::AudioZoneQuality,
-        bangumi_follow_info::BangumiFollowInfo, bangumi_info::BangumiInfo,
-        bangumi_media_url::BangumiMediaUrl, bangumi_media_url_v2::BangumiMediaUrlV2,
-        cheese_info::CheeseInfo, cheese_media_url::CheeseMediaUrl, fav_folders::FavFolders,
-        fav_info::FavInfo, get_bangumi_follow_info_params::GetBangumiFollowInfoParams,
-        get_bangumi_info_params::GetBangumiInfoParams, get_cheese_info_params::GetCheeseInfoParams,
-        get_fav_info_params::GetFavInfoParams, get_history_info_params::GetHistoryInfoParams,
+        bangumi_follow_info::BangumiFollowInfo,
+        bangumi_info::BangumiInfo,
+        bangumi_media_url::BangumiMediaUrl,
+        bangumi_media_url_v2::BangumiMediaUrlV2,
+        cheese_info::CheeseInfo,
+        cheese_media_url::CheeseMediaUrl,
+        fav_folders::FavFolders,
+        fav_info::FavInfo,
+        get_bangumi_follow_info_params::GetBangumiFollowInfoParams,
+        get_bangumi_info_params::GetBangumiInfoParams,
+        get_cheese_info_params::GetCheeseInfoParams,
+        get_fav_info_params::GetFavInfoParams,
+        get_history_info_params::GetHistoryInfoParams,
         get_normal_info_params::GetNormalInfoParams,
-        get_user_video_info_params::GetUserVideoInfoParams, history_info::HistoryInfo,
-        normal_info::NormalInfo, normal_media_url::NormalMediaUrl, player_info::PlayerInfo,
-        qrcode_data::QrcodeData, qrcode_status::QrcodeStatus, skip_segments::SkipSegments,
-        subtitle::Subtitle, tags::Tags, user_info::UserInfo, user_video_info::UserVideoInfo,
+        get_user_video_info_params::GetUserVideoInfoParams,
+        history_info::HistoryInfo,
+        normal_info::NormalInfo,
+        normal_media_url::NormalMediaUrl,
+        player_info::PlayerInfo,
+        qrcode_data::QrcodeData,
+        qrcode_status::QrcodeStatus,
+        skip_segments::SkipSegments,
+        subtitle::Subtitle,
+        tags::Tags,
+        user_info::UserInfo,
+        user_video_info::UserVideoInfo,
         watch_later_info::WatchLaterInfo,
     },
 };
@@ -1188,10 +1203,7 @@ impl BiliClient {
     }
 
     #[instrument(level = "error", skip_all, fields(sid = sid))]
-    pub async fn get_audio_song_web_info(
-        &self,
-        sid: i64,
-    ) -> eyre::Result<AudioSingleSearchResult> {
+    pub async fn get_audio_song_web_info(&self, sid: i64) -> eyre::Result<AudioSingleSearchResult> {
         let params = json!({"sid": sid});
         let request = self
             .api_client
@@ -1501,11 +1513,226 @@ pub enum AudioStreamError {
     Other(eyre::Report),
 }
 
-#[derive(Default, Debug, Clone, Serialize, Deserialize)]
+#[derive(Default, Debug, Clone, Serialize)]
 pub struct BiliResp {
     pub code: i64,
-    #[serde(default, alias = "message")]
     pub msg: String,
-    #[serde(alias = "result")]
+    pub message: Option<String>,
     pub data: Option<serde_json::Value>,
+    pub result: Option<serde_json::Value>,
+}
+
+impl BiliResp {
+    pub fn msg_text(&self) -> &str {
+        if !self.msg.is_empty() {
+            &self.msg
+        } else {
+            self.message.as_deref().unwrap_or("")
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BiliResp {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawBiliResp {
+            code: i64,
+            #[serde(default)]
+            msg: String,
+            #[serde(default)]
+            message: Option<String>,
+            #[serde(default)]
+            data: Option<serde_json::Value>,
+            #[serde(default)]
+            result: Option<serde_json::Value>,
+        }
+
+        let raw = RawBiliResp::deserialize(deserializer)?;
+        let msg = if raw.msg.is_empty() {
+            raw.message.clone().unwrap_or_default()
+        } else {
+            raw.msg
+        };
+        let data = match &raw.data {
+            Some(value) if !value.is_null() => raw.data.clone(),
+            _ => raw.result.clone().or(raw.data.clone()),
+        };
+
+        Ok(Self {
+            code: raw.code,
+            msg,
+            message: raw.message,
+            data,
+            result: raw.result,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::audio_info::{
+        AudioMenuSearchResult, RawAudioMenuResponse, RawAudioSong, disambiguate_audio_menu_7201009,
+    };
+
+    fn parse_resp(body: &str) -> BiliResp {
+        serde_json::from_str(body).expect("BiliResp should parse live JSON")
+    }
+
+    #[test]
+    fn bili_resp_accepts_coexisting_msg_and_message() {
+        let personal = parse_resp(include_str!("types/fixtures/web_menu_info_am198664.json"));
+        assert_eq!(personal.code, 0);
+        assert_eq!(personal.msg, "success");
+        assert_eq!(personal.message.as_deref(), Some("OK"));
+        assert_eq!(personal.msg_text(), "success");
+        assert!(personal.data.is_some());
+
+        let missing = parse_resp(include_str!(
+            "types/fixtures/web_menu_info_am999999999.json"
+        ));
+        assert_eq!(missing.code, 0);
+        assert_eq!(missing.msg, "success");
+        assert_eq!(missing.message.as_deref(), Some("OK"));
+        assert!(missing.data.as_ref().is_none_or(serde_json::Value::is_null));
+
+        let song = parse_resp(include_str!("types/fixtures/web_song_info_au15664.json"));
+        assert_eq!(song.code, 0);
+        assert_eq!(song.msg, "success");
+        assert_eq!(song.message.as_deref(), Some("OK"));
+    }
+
+    #[test]
+    fn live_json_audio_song_and_menu_payloads_parse() {
+        let playing = parse_resp(include_str!("types/fixtures/songs_playing_au15664.json"));
+        let playing_song = serde_json::from_value::<RawAudioSong>(playing.data.clone().unwrap())
+            .unwrap()
+            .into_song_info();
+        assert_eq!(playing_song.sid, 15664);
+        assert_eq!(playing_song.uid, 684_169);
+        assert_eq!(playing_song.uname, "茶理理理子");
+        assert!(!playing_song.cover.is_empty());
+
+        let web_song = parse_resp(include_str!("types/fixtures/web_song_info_au15664.json"));
+        let web_song = serde_json::from_value::<RawAudioSong>(web_song.data.clone().unwrap())
+            .unwrap()
+            .into_song_info();
+        assert_eq!(web_song.sid, 15664);
+        assert_eq!(web_song.uid, 684_169);
+        assert_eq!(web_song.uname, "茶理理理子");
+
+        let personal_menu = parse_resp(include_str!("types/fixtures/menus_am198664.json"));
+        assert_eq!(personal_menu.code, 7201009);
+        let personal_info = parse_resp(include_str!("types/fixtures/web_menu_info_am198664.json"));
+        let personal =
+            disambiguate_audio_menu_7201009(198664, personal_info.data.as_ref()).unwrap();
+        assert_eq!(
+            personal,
+            AudioMenuSearchResult::PersonalPlaylist {
+                am_id: 198664,
+                title: "默认歌单".to_string(),
+                author: "哇去你的取名字".to_string(),
+                web_url: "https://www.bilibili.com/audio/am198664".to_string(),
+            }
+        );
+
+        let public_menu = parse_resp(include_str!("types/fixtures/menus_am71559.json"));
+        assert_eq!(public_menu.code, 0);
+        let raw_menu: RawAudioMenuResponse =
+            serde_json::from_value(public_menu.data.clone().unwrap()).unwrap();
+        let menu_info = raw_menu.menu.unwrap().into_menu_info(71559);
+        assert_eq!(menu_info.am_id, 71559);
+        assert!(!menu_info.title.is_empty());
+        assert!(!raw_menu.songs_list.is_empty());
+        let first_song = raw_menu
+            .songs_list
+            .into_iter()
+            .next()
+            .unwrap()
+            .into_song_info();
+        assert!(first_song.sid > 0);
+        assert!(first_song.uid > 0);
+
+        let missing_menu = parse_resp(include_str!("types/fixtures/menus_am999999999.json"));
+        assert_eq!(missing_menu.code, 7201009);
+        let missing_info = parse_resp(include_str!(
+            "types/fixtures/web_menu_info_am999999999.json"
+        ));
+        let missing =
+            disambiguate_audio_menu_7201009(999_999_999, missing_info.data.as_ref()).unwrap();
+        assert_eq!(
+            missing,
+            AudioMenuSearchResult::NotFound { am_id: 999_999_999 }
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "hits live Bilibili audio APIs"]
+    async fn live_audio_endpoints_parse_for_known_ids() {
+        let client = Client::builder().user_agent(USER_AGENT).build().unwrap();
+
+        let playing = client
+            .get("https://api.bilibili.com/audio/music-service-c/songs/playing")
+            .query(&[("song_id", "15664")])
+            .header("referer", REFERRER)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let playing = parse_resp(&playing);
+        assert_eq!(playing.code, 0);
+        let song = serde_json::from_value::<RawAudioSong>(playing.data.unwrap())
+            .unwrap()
+            .into_song_info();
+        assert_eq!(song.sid, 15664);
+        assert!(song.uid > 0);
+
+        for am_id in [198664_i64, 71559, 999_999_999] {
+            let menu_body = client
+                .get(format!(
+                    "https://api.bilibili.com/audio/music-service-c/menus/{am_id}"
+                ))
+                .header("referer", REFERRER)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            let menu = parse_resp(&menu_body);
+            if menu.code == 0 {
+                let raw: RawAudioMenuResponse = serde_json::from_value(menu.data.unwrap()).unwrap();
+                assert!(raw.menu.is_some());
+            } else {
+                assert_eq!(menu.code, 7201009);
+                let info_body = client
+                    .get("https://www.bilibili.com/audio/music-service-c/web/menu/info")
+                    .query(&[("sid", am_id.to_string())])
+                    .header("referer", REFERRER)
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                let info = parse_resp(&info_body);
+                let resolved = disambiguate_audio_menu_7201009(am_id, info.data.as_ref()).unwrap();
+                match am_id {
+                    198664 => assert!(matches!(
+                        resolved,
+                        AudioMenuSearchResult::PersonalPlaylist { .. }
+                    )),
+                    999_999_999 => {
+                        assert_eq!(resolved, AudioMenuSearchResult::NotFound { am_id })
+                    }
+                    _ => panic!("unexpected 7201009 for am{am_id}: {resolved:?}"),
+                }
+            }
+        }
+    }
 }
