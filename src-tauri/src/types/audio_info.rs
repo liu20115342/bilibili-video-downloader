@@ -40,6 +40,23 @@ fn normalize_non_empty(value: Option<String>) -> Option<String> {
     })
 }
 
+fn first_nonzero(values: &[i64]) -> i64 {
+    values
+        .iter()
+        .copied()
+        .find(|&value| value != 0)
+        .unwrap_or(0)
+}
+
+fn first_non_empty(values: &[&str]) -> String {
+    values
+        .iter()
+        .map(|value| value.trim())
+        .find(|value| !value.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
 fn normalize_timestamp_sec(ts: i64) -> i64 {
     if ts > 1_000_000_000_000 {
         ts / 1000
@@ -239,37 +256,40 @@ pub(crate) struct RawAudioSong {
     pub title: String,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub author: String,
-    #[serde(
-        alias = "up_name",
-        alias = "uploader_name",
-        deserialize_with = "deserialize_null_default"
-    )]
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub uname: String,
-    #[serde(
-        alias = "up_mid",
-        alias = "mid",
-        deserialize_with = "deserialize_null_default"
-    )]
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub up_name: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub uploader_name: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub uid: i64,
-    #[serde(
-        alias = "up_img",
-        alias = "up_avatar",
-        alias = "face",
-        deserialize_with = "deserialize_null_default"
-    )]
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub mid: i64,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub up_mid: i64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub up_avatar: String,
-    #[serde(alias = "cover_url", deserialize_with = "deserialize_null_default")]
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub up_img: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub face: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub cover: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub cover_url: String,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub intro: String,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub duration: u64,
-    #[serde(alias = "pass_time", deserialize_with = "deserialize_null_default")]
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub passtime: i64,
     #[serde(deserialize_with = "deserialize_null_default")]
+    pub pass_time: i64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub ctime: i64,
-    #[serde(alias = "lyric")]
     pub lyric_url: Option<String>,
+    pub lyric: Option<String>,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub aid: i64,
     #[serde(deserialize_with = "deserialize_null_default")]
@@ -292,26 +312,36 @@ pub(crate) struct RawAudioSong {
     pub limitdesc: String,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub qualities: Vec<AudioSongQuality>,
-    #[serde(alias = "play_num", deserialize_with = "deserialize_null_default")]
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub play_count: i64,
-    #[serde(
-        alias = "collection_num",
-        deserialize_with = "deserialize_null_default"
-    )]
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub play_num: i64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub collect_count: i64,
-    #[serde(alias = "comment_num", deserialize_with = "deserialize_null_default")]
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub collection_num: i64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub reply_count: i64,
     #[serde(deserialize_with = "deserialize_null_default")]
+    pub comment_num: i64,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub coin_num: i64,
-    #[serde(alias = "snum", deserialize_with = "deserialize_null_default")]
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub share_count: i64,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub snum: i64,
     pub statistic: Option<RawAudioStatistic>,
 }
 
 impl RawAudioSong {
     pub fn into_song_info(self) -> AudioSongInfo {
         let sid = if self.id != 0 { self.id } else { self.song_id };
-        let lyric_url = normalize_non_empty(self.lyric_url);
+        let uname = first_non_empty(&[&self.uname, &self.up_name, &self.uploader_name]);
+        let uid = first_nonzero(&[self.uid, self.up_mid, self.mid]);
+        let up_avatar = first_non_empty(&[&self.up_avatar, &self.up_img, &self.face]);
+        let cover = first_non_empty(&[&self.cover, &self.cover_url]);
+        let lyric_url =
+            normalize_non_empty(self.lyric_url).or_else(|| normalize_non_empty(self.lyric));
         let has_lyric = lyric_url.is_some();
         let bvid = normalize_non_empty(self.bvid);
         let aid = if self.aid > 0 {
@@ -320,13 +350,18 @@ impl RawAudioSong {
             parse_avid_str(&self.avid)
         };
         let cid = (self.cid > 0).then_some(self.cid);
-        let pub_ts = if self.passtime > 0 {
-            normalize_timestamp_sec(self.passtime)
+        let passtime = first_nonzero(&[self.passtime, self.pass_time]);
+        let pub_ts = if passtime > 0 {
+            normalize_timestamp_sec(passtime)
         } else if self.ctime > 0 {
             normalize_timestamp_sec(self.ctime)
         } else {
             0
         };
+        let play_count = first_nonzero(&[self.play_count, self.play_num]);
+        let collect_count = first_nonzero(&[self.collect_count, self.collection_num]);
+        let reply_count = first_nonzero(&[self.reply_count, self.comment_num]);
+        let share_count = first_nonzero(&[self.share_count, self.snum]);
         let is_off = self.is_off != 0;
         let is_del = self.is_del.unwrap_or(0) != 0;
         let is_cacheable = self.is_cacheable.unwrap_or(true);
@@ -341,44 +376,39 @@ impl RawAudioSong {
         let (play_count, collect_count, reply_count, share_count) =
             if let Some(stat) = self.statistic {
                 (
-                    if self.play_count > 0 {
-                        self.play_count
+                    if play_count > 0 {
+                        play_count
                     } else {
                         stat.play
                     },
-                    if self.collect_count > 0 {
-                        self.collect_count
+                    if collect_count > 0 {
+                        collect_count
                     } else {
                         stat.collect
                     },
-                    if self.reply_count > 0 {
-                        self.reply_count
+                    if reply_count > 0 {
+                        reply_count
                     } else {
                         stat.comment
                     },
-                    if self.share_count > 0 {
-                        self.share_count
+                    if share_count > 0 {
+                        share_count
                     } else {
                         stat.share
                     },
                 )
             } else {
-                (
-                    self.play_count,
-                    self.collect_count,
-                    self.reply_count,
-                    self.share_count,
-                )
+                (play_count, collect_count, reply_count, share_count)
             };
 
         AudioSongInfo {
             sid,
             title: self.title,
             author: self.author,
-            uname: self.uname,
-            uid: self.uid,
-            up_avatar: self.up_avatar,
-            cover: self.cover,
+            uname,
+            uid,
+            up_avatar,
+            cover,
             intro: self.intro,
             duration: self.duration,
             pub_ts,
@@ -684,5 +714,54 @@ mod tests {
         assert!(is_audio_offlined_api_code(7201006));
         assert!(!is_audio_offlined_api_code(0));
         assert!(!is_audio_offlined_api_code(7201009));
+    }
+
+    #[test]
+    fn raw_audio_song_parses_live_playing_json_with_mid_and_up_mid() {
+        let playing: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/songs_playing_au15664.json")).unwrap();
+        let data = playing.get("data").cloned().unwrap();
+        assert!(data.get("mid").is_some());
+        assert!(data.get("up_mid").is_some());
+
+        let song = serde_json::from_value::<RawAudioSong>(data)
+            .unwrap()
+            .into_song_info();
+        assert_eq!(song.sid, 15664);
+        assert_eq!(song.uid, 684_169);
+        assert_eq!(song.uname, "茶理理理子");
+        assert_eq!(song.author, "茶理理");
+        assert!(song.has_lyric);
+        assert!(!song.cover.is_empty());
+        assert!(!song.up_avatar.is_empty());
+    }
+
+    #[test]
+    fn raw_audio_song_parses_live_web_song_info_json() {
+        let web: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/web_song_info_au15664.json")).unwrap();
+        let song = serde_json::from_value::<RawAudioSong>(web.get("data").cloned().unwrap())
+            .unwrap()
+            .into_song_info();
+        assert_eq!(song.sid, 15664);
+        assert_eq!(song.uid, 684_169);
+        assert_eq!(song.uname, "茶理理理子");
+        assert!(song.play_count > 0);
+    }
+
+    #[test]
+    fn raw_audio_song_parses_live_menu_song_json() {
+        let menu: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/menus_am71559.json")).unwrap();
+        let first = menu["data"]["songsList"][0].clone();
+        assert!(first.get("id").is_some());
+        assert!(first.get("song_id").is_some());
+        let song = serde_json::from_value::<RawAudioSong>(first)
+            .unwrap()
+            .into_song_info();
+        assert!(song.sid > 0);
+        assert!(song.uid > 0);
+        assert!(!song.uname.is_empty());
+        assert!(!song.cover.is_empty());
     }
 }
